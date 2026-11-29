@@ -223,11 +223,41 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
     }
 }
 
-/// The host copy of `[src, src + len)` if shaders write it: what it holds at
-/// a place in a list is not what title memory holds at submission.
+/// Whether a copy out of title memory the card reads and writes in place
+/// (renderer port 1, `crate::port`) is made by the card out of that memory,
+/// at the copy's place in the list (`VICTORY_COPIES_FROM_PLACE`; `=0`: out of
+/// upload memory that takes the source's bytes when the list is submitted,
+/// as before; A/B-able). On under Wine, where it was looked at; on Windows
+/// only where it is set to 1.
+///
+/// Memory in place is what shaders wrote, with no host copy to say so: taken
+/// at submission, a source that a dispatch of the same submission (or one
+/// still in the air) writes is read as it was before. The title copies 25
+/// stretches a frame out of what its passes have just written (some 90 KB:
+/// what its culling leaves for the draws), and with the port on 24 of them
+/// were taken at submission: the boat mission's trees and palms came and
+/// went from one frame to the next, and bare trees stood where green ones
+/// do, whatever the order of the clamps (runs 300 to 305); with the port off
+/// they stood (run 306). With this all 25 are the card's, and the trees
+/// stand but for one to ten frames at one point of one shot (runs 307 and
+/// 308; docs/linux-wine.md).
+///
+/// What it changes besides: a source in place that the title's CPU writes is
+/// read when the card runs the copy, not when the list is submitted (as on
+/// the console).
+fn from_place() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    crate::toggled!("VICTORY_COPIES_FROM_PLACE")
+        && (crate::pipeline::on_wine() || *ASKED.get_or_init(|| std::env::var_os("VICTORY_COPIES_FROM_PLACE").is_some_and(|v| v == "1")))
+}
+
+/// The host copy of `[src, src + len)` if shaders write it, or the title
+/// memory itself where the card has it in place ([`from_place`]): what it
+/// holds at a place in a list is not what title memory holds at submission.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
-    crate::shadow::peek(src as u64, len as u64)
-        .filter(|s| owned(s.written(), s.in_place(), s.stores_kept(), crate::memory::size_copies()))
+    crate::shadow::peek(src as u64, len as u64).filter(|s| {
+        if s.in_place() { from_place() } else { owned(s.written(), false, s.stores_kept(), crate::memory::size_copies()) }
+    })
 }
 
 /// Whether a source's host copy is the shaders' ([`shaders_own`]): written by
