@@ -335,9 +335,57 @@ fn in_place_alone() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_CONSTANTS_ORDER_ALONE").is_some_and(|v| v == "1"))
 }
 
+/// With [`in_place_order`]: such executions of one record without a count
+/// share a clamp pass while nothing recorded since that pass can have
+/// written arguments or waited for what did (`VICTORY_ORDER_EPOCHS`; `=0`:
+/// each alone, as before; A/B-able). On under Wine; on Windows only where
+/// it is set to 1 (run pop-15 there, with less to end a pass at, still had
+/// palms that came and went).
+///
+/// The title's records in place lie in its ring of constants, one for each
+/// mesh draw, and the draws follow one another by the hundred with nothing
+/// between them but pipelines, constants and tables (a frame of town, run
+/// 298's capture: 2,413 such clamps alone, each a dispatch of ours between
+/// two waits). The record an execution reads is still clamped after
+/// everything before it that can have changed it: a pass is not used by an
+/// execution in place once any of these was recorded after it: a dispatch
+/// (direct or indirect), a draw whose shaders store to buffers, a copy into
+/// a buffer, a barrier, a barrier group or a pipeline sync of the title's,
+/// a wait for a value or a value written at the bottom of the pipe, or
+/// another host list. What is left between the pass and the execution is
+/// state and draws that store to no buffer. In town some 2,180 clamps
+/// alone a frame become 129 passes, and the frame 29.1 ms where it was
+/// 33.1 (run 303, by turns in one run; docs/linux-wine.md).
+///
+/// `VICTORY_ORDER_EPOCHS_CHECK=1` (diagnostics) has the card compare, right
+/// before each such execution, the record its pass clamped with the one in
+/// the title's memory at that moment; the frame line counts those that
+/// differ: none in 480 s of the boat mission (run 300).
+fn order_epochs() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::toggled!("VICTORY_ORDER_EPOCHS")
+        && (crate::pipeline::on_wine() || *ASKED.get_or_init(|| std::env::var_os("VICTORY_ORDER_EPOCHS").is_some_and(|v| v == "1")))
+}
+
+/// `VICTORY_ORDER_EPOCHS_CHECK=1` ([`order_epochs`]).
+#[cfg(feature = "diagnostics")]
+fn order_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ORDER_EPOCHS_CHECK").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_ORDER_EPOCHS_CHECK_ALL=1`: [`order_check`] for every record
+/// read from a pass for several, host copies' too.
+#[cfg(feature = "diagnostics")]
+fn order_check_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ORDER_EPOCHS_CHECK_ALL").is_some_and(|v| v == "1"))
+}
+
 /// Since the last line: indirect executions with arguments in place, those
-/// clamped alone for it, and the 1 MiB ranges they came from (diagnostics).
-static IN_PLACE_INDIRECT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// clamped alone for it, the passes opened for the others of them
+/// ([`order_epochs`]), and the 1 MiB ranges they came from (diagnostics).
+static IN_PLACE_INDIRECT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 #[cfg(feature = "diagnostics")]
 static IN_PLACE_RANGES: std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3]>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
@@ -345,7 +393,6 @@ static IN_PLACE_RANGES: std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3
 #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
 fn in_place_indirect(arguments: u64, kind: u32) {
     IN_PLACE_INDIRECT[0].fetch_add(1, Ordering::Relaxed);
-    IN_PLACE_INDIRECT[1].fetch_add(u64::from(in_place_order()), Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     {
         let slot = match kind {
@@ -361,9 +408,22 @@ fn in_place_indirect(arguments: u64, kind: u32) {
 /// With the frame line: indirect executions with arguments in place per
 /// frame over `frames`, and the ranges most of them came from.
 pub(crate) fn in_place_indirect_line(frames: f64) {
-    let [all, alone] = [0, 1].map(|i| IN_PLACE_INDIRECT[i].swap(0, Ordering::Relaxed));
+    let [all, alone, passes] = [0, 1, 2].map(|i| IN_PLACE_INDIRECT[i].swap(0, Ordering::Relaxed));
     if all == 0 {
         return;
+    }
+    // The card's own check of the passes ([`order_epochs`]), if it ran.
+    let [checked, differ, empty, last_at, last_asked, last_clamped] = crate::host::order_checked();
+    if checked > 0 {
+        tracing::info!(
+            "renderer port 1: records clamped in a pass for several (VICTORY_ORDER_EPOCHS) compared on the card with the title's memory right before their execution: {:.0} a frame, {} differ ({} of them clamped to nothing), the last one at {:#x} of its buffer: {:#x} there, {:#x} clamped",
+            checked as f64 / frames,
+            differ,
+            empty,
+            last_at,
+            last_asked,
+            last_clamped,
+        );
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -376,18 +436,20 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
             .map(|(mb, n)| format!("{:#x}+1MiB: {:.0} draws {:.0} dispatches {:.0} mesh", mb << 20, n[0] as f64 / frames, n[1] as f64 / frames, n[2] as f64 / frames))
             .collect();
         tracing::info!(
-            "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}, of them {:.0} clamped after the last shader write before them (VICTORY_PORT_CONSTANTS_ORDER); from {} ranges of 1 MiB, the busiest: {}",
+            "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}, of them {:.0} clamped after the last shader write before them (VICTORY_PORT_CONSTANTS_ORDER) and {:.0} passes for the others in order (VICTORY_ORDER_EPOCHS); from {} ranges of 1 MiB, the busiest: {}",
             all as f64 / frames,
             alone as f64 / frames,
+            passes as f64 / frames,
             by.len(),
             top.join("; ")
         );
     }
     #[cfg(not(feature = "diagnostics"))]
     tracing::info!(
-        "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}, of them {:.0} clamped after the last shader write before them (VICTORY_PORT_CONSTANTS_ORDER)",
+        "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}, of them {:.0} clamped after the last shader write before them (VICTORY_PORT_CONSTANTS_ORDER) and {:.0} passes for the others in order (VICTORY_ORDER_EPOCHS)",
         all as f64 / frames,
         alone as f64 / frames,
+        passes as f64 / frames,
     );
 }
 
@@ -488,6 +550,10 @@ struct Batch {
     /// Title ranges shaders declared they wrote since the batch opened
     /// (`VICTORY_BATCH_EXACT=1`).
     written: Vec<(u64, u64)>,
+    /// The title waited for earlier work since, or wrote a value: no
+    /// execution with arguments in place reads from this pass any more
+    /// ([`order_epochs`]).
+    waited: bool,
 }
 
 /// The host copies arguments were read from last: what a batch opens with,
@@ -4197,8 +4263,10 @@ impl State {
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
-        if self.batch.as_ref().is_some_and(|b| b.wrote) {
-            self.batch = None;
+        match &mut self.batch {
+            Some(b) if b.wrote => self.batch = None,
+            Some(b) => b.waited = true,
+            None => {}
         }
     }
 
@@ -4211,6 +4279,7 @@ impl State {
         args: &std::sync::Arc<crate::shadow::Shadow>,
         arguments: u64,
         kind: u32,
+        in_place: bool,
     ) -> Option<(ID3D12Resource, u64)> {
         const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
@@ -4220,8 +4289,8 @@ impl State {
             self.fenced = false;
         }
         // A draw after dispatches waits for them.
-        if kind != DISPATCH {
-            self.synced();
+        if kind != DISPATCH && self.batch.as_ref().is_some_and(|b| b.wrote) {
+            self.batch = None;
         }
         let (id, offset) = (args.id(), args.offset(arguments));
         if self.batch.as_ref().is_some_and(|b| b.written.iter().any(|&(at, len)| at < arguments + 64 && arguments < at + len)) {
@@ -4237,7 +4306,8 @@ impl State {
         self.host_pipeline = 0;
         self.clear_host_roots(Some(1));
         let at = table.place(id, offset, kind)?;
-        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, written: Vec::new() });
+        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, written: Vec::new(), waited: false });
+        IN_PLACE_INDIRECT[2].fetch_add(u64::from(in_place), Ordering::Relaxed);
         Some((scratch, at))
     }
 
@@ -4340,24 +4410,40 @@ impl State {
             in_place_indirect(arguments, kind);
         }
         let ordered = in_place && in_place_order();
+        // In a pass with the others in place around it ([`order_epochs`]),
+        // unless something was recorded since the pass that can have
+        // written arguments or waited for what did.
+        let epochs = ordered && batches() > 0 && max == 1 && count.is_none() && order_epochs();
         // Alone (`VICTORY_PORT_CONSTANTS_ORDER_ALONE=1`): no batch at all.
         // Else a batch that a shader writing buffers was recorded after is
         // not used: a new one is opened here, after it (what
         // `VICTORY_INDIRECT_BATCH=1` does for every batch).
-        let alone = ordered && in_place_alone();
+        let alone = ordered && !epochs && in_place_alone();
         if ordered {
-            if alone || self.batch.as_ref().is_some_and(|b| b.wrote) {
+            if alone || self.batch.as_ref().is_some_and(|b| b.wrote || !b.written.is_empty() || (epochs && b.waited)) {
                 self.batch = None;
             }
             self.window = None;
         }
+        IN_PLACE_INDIRECT[1].fetch_add(u64::from(alone), Ordering::Relaxed);
         // One record without a count: clamped in a batch (`batches`).
         let batch = if !alone && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
-            self.batched(list, &args, arguments, kind)
+            self.batched(list, &args, arguments, kind, in_place)
         } else {
             None
         };
+        // Diagnostics: the card says whether that record is the one a
+        // clamp recorded here would read.
+        #[cfg(feature = "diagnostics")]
+        if (epochs || order_check_all())
+            && order_check()
+            && let Some((scratch, at)) = &batch
+            && crate::indirect::check(list, (&args.buffer, args.offset(arguments)), (scratch, *at), kind)
+        {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
         if batch.is_some() {
             self.window = None;
         }

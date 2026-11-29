@@ -2211,6 +2211,10 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
             )
         });
     }
+    // (Arguments may be what another queue's lists wrote from here on:
+    // `State::synced`.)
+    #[cfg(windows)]
+    with_state(this, |_, state| state.synced());
     // The list is cut here, and the wait stands before what follows.
     #[cfg(windows)]
     if crate::queue::cuts() {
@@ -2262,6 +2266,9 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    // (As a wait for what follows: `State::synced`.)
+    #[cfg(windows)]
+    with_state(this, |_, state| state.synced());
     defer_write(this, address, Written::Value(u64::from(value)), 4);
     value_written(this, address, u64::from(value));
 }
@@ -2273,6 +2280,8 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
         SYSTEM_TIMESTAMP => Written::SystemTimestamp,
         _ => Written::Value(value),
     };
+    #[cfg(windows)]
+    with_state(this, |_, state| state.synced());
     defer_write(this, address, what, 8);
     if let Written::Value(value) = what {
         value_written(this, address, value);
