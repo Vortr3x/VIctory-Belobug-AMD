@@ -682,7 +682,7 @@ static SYNC_JOBS_NS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::ato
 #[cfg(windows)]
 fn sync_jobs() -> (usize, usize) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let default_fine = || *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_FINE").is_some_and(|v| v != "0"));
+    let default_fine = || *ON.get_or_init(|| crate::switch::opted_in("VICTORY_SYNC_FINE"));
     #[cfg(feature = "diagnostics")]
     let fine = crate::ab::pick("VICTORY_SYNC_FINE").unwrap_or_else(default_fine);
     #[cfg(not(feature = "diagnostics"))]
@@ -878,6 +878,23 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
         .filter_map(|heap| heap.host.get()?.as_ref())
         .max_by_key(|host| host.count())?;
     Some(f(host))
+}
+
+/// Calls `f` on every live shader-visible view host heap.
+#[cfg(windows)]
+pub(crate) fn with_each_view_heap(mut f: impl FnMut(&host::HostHeap)) {
+    let Ok(heaps) = SHADER_HEAPS.try_read() else {
+        return;
+    };
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            f(host);
+        }
+    }
 }
 
 /// Makes dynamic slot `index` of the host heap behind the title heap at

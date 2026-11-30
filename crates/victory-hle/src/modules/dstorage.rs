@@ -1416,12 +1416,35 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
-    })?;
+    if let Some(tables) = tables {
+        into_destination(request, size, |out| {
+            bcpack::decode(bc, &source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+        })?;
+    } else if let Err(hr) = into_destination(request, size, |out| inflate(&source, out)) {
+        if options & MEMORY_SOURCE == 0
+            && let Ok(fresh) = read_source(request)
+        {
+            let changed = fresh.as_ref() != source.as_ref();
+            tracing::warn!(
+                offset = request.offset,
+                source_size = request.source_size,
+                size,
+                bytes_changed_on_reread = changed,
+                "dstorage: zlib failed, retrying with fresh read"
+            );
+            if into_destination(request, size, |out| inflate(&fresh, out)).is_ok() {
+                tracing::warn!(
+                    offset = request.offset,
+                    bytes_changed_on_reread = changed,
+                    "dstorage: zlib retry succeeded"
+                );
+                return Ok(());
+            }
+        }
+        return Err(fail(hr, "zlib"));
+    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -1471,7 +1494,16 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
         match status {
             Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
             other => {
-                tracing::debug!(?other, "dstorage: zlib stream");
+                tracing::warn!(
+                    ?other,
+                    in_pos,
+                    out_pos,
+                    out_len,
+                    written,
+                    source_len = source.len(),
+                    source_head = format_args!("{:02x?}", &source[..source.len().min(16)]),
+                    "dstorage: zlib stream failed"
+                );
                 Err(INVALID_DATA)
             }
         }

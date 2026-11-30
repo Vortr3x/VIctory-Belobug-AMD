@@ -36,15 +36,7 @@ const MIB: usize = 1 << 20;
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
-    static WINE: LazyLock<bool> = LazyLock::new(|| {
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-        // SAFETY: plain lookups in ntdll, always loaded.
-        unsafe {
-            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
-        }
-    });
-    *WINE
+    victory_gpu::on_wine()
 }
 
 /// Standard memory the title has handed to the system.
@@ -177,8 +169,15 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc"
         );
     }
-    if !at.is_null() && !placeholder {
-        victory_gpu::title_memory_allocated(at as usize, size);
+    if !at.is_null() {
+        if placeholder || (kind & MEM_RESERVE_PLACEHOLDER != 0 && kind & MEM_REPLACE_PLACEHOLDER == 0) {
+            victory_gpu::title_memory_placeholder(at as usize, size, true);
+        } else {
+            if kind & MEM_REPLACE_PLACEHOLDER != 0 {
+                victory_gpu::title_memory_placeholder(at as usize, size, false);
+            }
+            victory_gpu::title_memory_allocated(at as usize, size);
+        }
     }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
@@ -366,6 +365,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            victory_gpu::title_memory_freed(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
@@ -398,6 +398,47 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// A bit per page: has non-zero or externally written data in `Section`.
+    has_section_data: Box<[std::sync::atomic::AtomicU64]>,
+    /// A bit per page: currently backed by an un-aliased private `VirtualAlloc2` allocation.
+    private_mapped: Box<[std::sync::atomic::AtomicU64]>,
+    /// Number of active `write_physical` / live `PageWindow` writers targeting this section.
+    active_writes: std::sync::atomic::AtomicUsize,
+}
+
+impl Section {
+    fn page_bit(bits: &[std::sync::atomic::AtomicU64], index: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        bits.get(index / 64).is_some_and(|w| (w.load(Ordering::Acquire) >> (index % 64)) & 1 != 0)
+    }
+
+    fn set_page_bit(bits: &[std::sync::atomic::AtomicU64], index: usize, value: bool) {
+        use std::sync::atomic::Ordering;
+        if let Some(word) = bits.get(index / 64) {
+            let mask = 1u64 << (index % 64);
+            if value {
+                word.fetch_or(mask, Ordering::Release);
+            } else {
+                word.fetch_and(!mask, Ordering::Release);
+            }
+        }
+    }
+
+    fn has_section_data(&self, index: usize) -> bool {
+        Self::page_bit(&self.has_section_data, index)
+    }
+
+    fn mark_section_data(&self, index: usize) {
+        Self::set_page_bit(&self.has_section_data, index, true);
+    }
+
+    fn is_private(&self, index: usize) -> bool {
+        Self::page_bit(&self.private_mapped, index)
+    }
+
+    fn set_private(&self, index: usize, value: bool) {
+        Self::set_page_bit(&self.private_mapped, index, value);
+    }
 }
 
 impl Section {
@@ -437,7 +478,8 @@ impl Section {
             if run == 0 {
                 continue; // another worker committed it meanwhile
             }
-            if !commit(base + page * PAGE, run * PAGE) {
+            // Sections on Wine are already created with SEC_COMMIT.
+            if !on_wine() && !commit(base + page * PAGE, run * PAGE) {
                 return None;
             }
             for p in page..page + run {
@@ -465,7 +507,8 @@ impl Section {
         if lean() && done() {
             return true;
         }
-        if !counted(Call::Commit, || commit(base, len)) {
+        // Sections on Wine are already created with SEC_COMMIT.
+        if !on_wine() && !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
         for p in pages {
@@ -515,6 +558,8 @@ struct Physical {
     /// Placeholders that are some view's own, left by its unmapping: address
     /// and length. The title may have joined one with others since.
     holes: HashMap<usize, usize>,
+    /// Addresses of active `PAGE`-sized un-aliased views backed by `VirtualAlloc2` on Wine.
+    privates: std::collections::HashSet<usize>,
 }
 
 impl Physical {
@@ -523,11 +568,28 @@ impl Physical {
         self.views
             .range(..=at)
             .next_back()
-            .filter(|(base, (size, _))| at < *base + size)
+            .filter(|(base, (size, _))| at < **base + size)
             .map(|(base, (_, s))| Slice {
                 index: s.index + (at - base) / PAGE,
                 section: s.section.clone(),
             })
+    }
+
+    /// Whether `at` already maps `want` (or is already unmapped when `None`).
+    fn already_mapped(&self, at: usize, want: Option<&Slice>) -> bool {
+        let there = self
+            .views
+            .range(..=at)
+            .next_back()
+            .filter(|(base, (size, _))| at < **base + size)
+            .map(|(&base, (_, s))| (base, s));
+        match (there, want) {
+            (None, None) => true,
+            (Some((base, s)), Some(w)) => {
+                Arc::ptr_eq(&s.section, &w.section) && s.index + (at - base) / PAGE == w.index
+            }
+            _ => false,
+        }
     }
 }
 
@@ -689,6 +751,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         pages: n,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        has_section_data: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        private_mapped: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        active_writes: std::sync::atomic::AtomicUsize::new(0),
     });
     let mut table = page_table_mut();
     let first = table.next_page;
@@ -835,10 +900,21 @@ pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(us
 /// One view per run of consecutive pages, not one per page: each view
 /// costs a map, a commit and an unmap (which flushes every core's TLB).
 /// False if a page is unknown or the host fails.
+struct SectionWriteGuard(Vec<Arc<Section>>);
+
+impl Drop for SectionWriteGuard {
+    fn drop(&mut self) {
+        for s in &self.0 {
+            s.active_writes.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
 pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
     let Some(runs) = runs(pages, offset, data.len()) else {
         return false;
     };
+    let _write_guard = ensure_section_runs(&runs);
     let (mut within, mut done) = (offset % PAGE, 0);
     for (slice, n) in &runs {
         let k = (n * PAGE - within).min(data.len() - done);
@@ -864,6 +940,7 @@ pub(crate) struct PageWindow {
     view: Window,
     within: usize,
     len: usize,
+    _write_guard: SectionWriteGuard,
 }
 
 enum Window {
@@ -892,6 +969,7 @@ impl PageWindow {
 /// reports.
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
     let runs = runs(pages, offset, len)?;
+    let write_guard = ensure_section_runs(&runs);
     let [(slice, n)] = runs.as_slice() else {
         return None;
     };
@@ -903,6 +981,7 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
         view,
         within: offset % PAGE,
         len,
+        _write_guard: write_guard,
     })
 }
 
@@ -979,6 +1058,21 @@ pub(crate) fn map_costs() -> Option<String> {
     let n: [u64; 15] = std::array::from_fn(|i| MAPPING[i].swap(0, Ordering::Relaxed));
     let time = |i: usize| matches!(i, 2 | 3 | 4 | 6 | 8 | 10 | 12 | 14);
     (n[0] + n[5] > 0).then(|| {
+        #[cfg(feature = "diagnostics")]
+        {
+            static LAST_VIEW_LOG: AtomicU64 = AtomicU64::new(0);
+            let calls = LAST_VIEW_LOG.fetch_add(1, Ordering::Relaxed);
+            if calls.is_multiple_of(5)
+                && let Ok(phys) = PHYSICAL.try_lock()
+            {
+                let total = phys.views.len();
+                let one_page = phys.views.values().filter(|(sz, _)| *sz == PAGE).count();
+                let ad = phys.views.range(0xad0000000..0xb50000000).count();
+                let sparse_tex = phys.views.range(0x540000000..0x950000000).count();
+                let privates = phys.privates.len();
+                tracing::info!(total, one_page, ad, sparse_tex, privates, "xmem live views");
+            }
+        }
         let all: Vec<String> = n
             .iter()
             .enumerate()
@@ -1082,10 +1176,15 @@ pub(crate) fn lift_thread() {
     }
 }
 
-/// Renderer port 1 (`VICTORY_PORT_CONSTANTS=1`; the GPU side's half is
-/// `victory_gpu`'s `port`): read here for xmem's part, [`arrange`].
+/// Renderer port 1 (`VICTORY_PORT_CONSTANTS`, off by default to match
+/// `victory_gpu::port`; `1` turns it on): xmem's part, [`arrange`].
 fn port_on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"));
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        match std::env::var("VICTORY_PORT_CONSTANTS").ok().as_deref().map(str::trim) {
+            Some("1") => true,
+            _ => false,
+        }
+    });
     *ON
 }
 
@@ -1204,40 +1303,63 @@ pub extern "system" fn XMemMapPhysicalPages(
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
-    let mut physical = physical();
-    if let Some(costed) = &mut costed {
-        costed.waited = costed.started.elapsed().as_nanos() as u64;
-    }
-    // Until the pages are mapped again: `unmap` takes whole views away and
-    // maps what stays of them again, and a mapped view is a reservation
-    // until it is committed. A read of title memory in place must not fall
-    // into that gap (`victory_gpu::title_memory_remapping`).
-    let _changing = victory_gpu::title_memory_remapping();
-    unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
+        let mut physical = physical();
+        if let Some(costed) = &mut costed {
+            costed.waited = costed.started.elapsed().as_nanos() as u64;
+        }
+        let has_any = n > 0
+            && (physical.views.range(..=base).next_back().is_some_and(|(&b, (sz, _))| b + sz > base)
+                || physical.views.range(base..base + n * PAGE).next().is_some());
+        if has_any {
+            let _changing = victory_gpu::title_memory_remapping();
+            unmap(&mut physical, base, n * PAGE);
+        }
         return address;
     };
     let slices: Vec<Option<Slice>> = {
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
     };
-    let mut i = 0;
-    while i < n {
-        let Some(first) = slices[i].clone() else {
-            tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
+    let mut valid_slices: Vec<Slice> = Vec::with_capacity(n);
+    for (idx, s) in slices.into_iter().enumerate() {
+        let Some(s) = s else {
+            tracing::warn!(page = pages[idx], "XMemMapPhysicalPages: unknown page");
             return std::ptr::null_mut();
         };
-        // One view per run of consecutive slices of one section.
-        let run = 1 + slices[i + 1..]
+        valid_slices.push(s);
+    }
+    let mut physical = physical();
+    if let Some(costed) = &mut costed {
+        costed.waited = costed.started.elapsed().as_nanos() as u64;
+    }
+    if valid_slices.iter().enumerate().all(|(i, s)| physical.already_mapped(base + i * PAGE, Some(s))) {
+        return address;
+    }
+    // Until the pages are mapped again: `unmap` takes whole views away and
+    // maps what stays of them again, and a mapped view is a reservation
+    // until it is committed. A read of title memory in place must not fall
+    // into that gap (`victory_gpu::title_memory_remapping`).
+    let _changing = victory_gpu::title_memory_remapping();
+    let mut i = 0;
+    while i < n {
+        if physical.already_mapped(base + i * PAGE, Some(&valid_slices[i])) {
+            i += 1;
+            continue;
+        }
+        let first = &valid_slices[i];
+        // One view per run of consecutive slices of one section not already mapped there.
+        let run = 1 + valid_slices[i + 1..]
             .iter()
             .zip(1..)
             .take_while(|&(slice, k)| {
-                slice.as_ref().is_some_and(|s| {
-                    Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
-                })
+                Arc::ptr_eq(&slice.section, &first.section)
+                    && slice.index == first.index + k
+                    && !physical.already_mapped(base + (i + k) * PAGE, Some(slice))
             })
             .count();
-        if !map(&mut physical, base + i * PAGE, run * PAGE, first) {
+        unmap(&mut physical, base + i * PAGE, run * PAGE);
+        if !map_coalesced(&mut physical, base + i * PAGE, run * PAGE, first.clone(), PlaceholderState::NeedsSplit) {
             return std::ptr::null_mut();
         }
         i += run;
@@ -1289,68 +1411,150 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// in place of what `to` shows; `from` 0 unmaps. The GPU's page-mapping
 /// copies (`victory_gpu`, queue `CopyPageMappingsBatchX`):
 /// the title maps pages into a pool view, then has the GPU map them into its tiled
-/// heap. Page by page; false if a source page is not mapped physical memory.
+/// heap. Coalesces contiguous runs; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
-    let (to, from, len) = (to as usize, from as usize, len as usize);
-    let _costed = Costed::begin(None);
-    let _busy = Busy::begin();
-    let mut physical = physical();
-    // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-    let _changing = victory_gpu::title_memory_remapping();
-    unmap(&mut physical, to, len);
-    for k in (0..len).step_by(PAGE) {
-        if from == 0 {
-            break;
-        }
-        let at = from + k;
-        let Some(slice) = physical.slice_at(at) else {
-            return false;
-        };
-        if !map(&mut physical, to + k, PAGE, slice) {
-            return false;
-        }
+    if len == 0 {
+        return true;
     }
-    true
+    map_aliases(&[(to, from, len)])
 }
 
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
     lift_thread();
-    if side_by_side() <= 1 {
-        return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
+    if ranges.is_empty() {
+        return true;
     }
-    // By the page: the address, and the one whose page it is to show.
-    let pages: Vec<(usize, Option<usize>)> = ranges
-        .iter()
-        .flat_map(|&(to, from, len)| {
-            (0..len as usize).step_by(PAGE).map(move |k| (to as usize + k, (from != 0).then_some(from as usize + k)))
-        })
-        .collect();
-    if pages.iter().any(|p| p.0 % PAGE != 0 || p.1.is_some_and(|from| from % PAGE != 0)) {
-        return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
+    for &(to, from, len) in ranges {
+        if !(to as usize).is_multiple_of(PAGE)
+            || !(from as usize).is_multiple_of(PAGE)
+            || !(len as usize).is_multiple_of(PAGE)
+        {
+            return false;
+        }
     }
     let mut ok = true;
-    let mut at = 0;
-    while at < pages.len() {
-        let _busy = Busy::begin();
-        let mut physical = physical();
-        let mut ops: Vec<Op> = Vec::new();
-        let mut touched = std::collections::HashSet::new();
-        for &(to, from) in &pages[at..] {
-            // A page the group changes already, or one it would be mapped
-            // from: after it.
-            if ops.len() == GROUP || touched.contains(&to) || from.is_some_and(|from| touched.contains(&from)) {
-                break;
+    let todo: BTreeMap<usize, Option<Slice>> = {
+        let physical = physical();
+        let mut staged: BTreeMap<usize, Option<Slice>> = BTreeMap::new();
+        for &(to, from, len) in ranges {
+            let (to, from, len) = (to as usize, from as usize, len as usize);
+            for k in (0..len).step_by(PAGE) {
+                let dst = to + k;
+                let slice = if from == 0 {
+                    None
+                } else {
+                    let src = from + k;
+                    let resolved = match staged.get(&src) {
+                        Some(entry) => entry.clone(),
+                        None => physical.slice_at(src),
+                    };
+                    if resolved.is_none() {
+                        ok = false;
+                    }
+                    resolved
+                };
+                staged.insert(dst, slice);
             }
-            let slice = from.map(|from| physical.slice_at(from));
-            ok &= !matches!(slice, Some(None));
-            touched.insert(to);
-            ops.push(Op::new(to, slice.flatten()));
-            at += 1;
+        }
+        staged.into_iter().filter(|(at, slice)| !physical.already_mapped(*at, slice.as_ref())).collect()
+    };
+    ok &= apply_changes(todo, false);
+    ok
+}
+
+enum BulkAction {
+    Unmap(usize, usize),
+    Run(usize, usize, Slice),
+}
+
+/// Applies a deduplicated map of `(address, target_slice_or_unmap)` by
+/// coalescing contiguous unmaps and contiguous slice runs, and running remaining
+/// scattered 1-page ops in [`GROUP`] batches across worker threads.
+fn apply_changes(mut todo: BTreeMap<usize, Option<Slice>>, count_pages: bool) -> bool {
+    {
+        let physical = physical();
+        todo.retain(|&at, want| !physical.already_mapped(at, want.as_ref()));
+    }
+    if todo.is_empty() {
+        return true;
+    }
+    let entries: Vec<(usize, Option<Slice>)> = todo.into_iter().collect();
+    let mut bulk: Vec<BulkAction> = Vec::new();
+    let mut singles: Vec<Op> = Vec::new();
+    {
+        let phys = physical();
+        let mut i = 0;
+        while i < entries.len() {
+            let (start, ref first) = entries[i];
+            match first {
+                None => {
+                    let mut run = 1;
+                    while i + run < entries.len()
+                        && entries[i + run].0 == start + run * PAGE
+                        && entries[i + run].1.is_none()
+                    {
+                        run += 1;
+                    }
+                    bulk.push(BulkAction::Unmap(start, run * PAGE));
+                    i += run;
+                }
+                Some(first_slice) => {
+                    let mut run = 1;
+                    while i + run < entries.len() && entries[i + run].0 == start + run * PAGE {
+                        if let Some(next_slice) = &entries[i + run].1
+                            && Arc::ptr_eq(&first_slice.section, &next_slice.section)
+                            && next_slice.index == first_slice.index + run
+                        {
+                            run += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if run >= 2 || has_coalesce_neighbor(&phys, start, first_slice) {
+                        bulk.push(BulkAction::Run(start, run * PAGE, first_slice.clone()));
+                    } else {
+                        singles.push(Op::new(start, Some(first_slice.clone())));
+                    }
+                    i += run;
+                }
+            }
+        }
+    }
+    let mut ok = true;
+    for chunk in bulk.chunks(GROUP) {
+        let _busy = Busy::begin();
+        let mut costed = Costed::begin(count_pages.then_some(chunk.len()));
+        let mut physical = physical();
+        if let Some(costed) = &mut costed {
+            costed.waited = costed.started.elapsed().as_nanos() as u64;
         }
         let _changing = victory_gpu::title_memory_remapping();
-        ok &= change(&mut physical, ops);
+        for action in chunk {
+            match action {
+                BulkAction::Unmap(start, len) => unmap(&mut physical, *start, *len),
+                BulkAction::Run(start, len, first) => {
+                    unmap(&mut physical, *start, *len);
+                    ok &= map_coalesced(&mut physical, *start, *len, first.clone(), PlaceholderState::NeedsSplit);
+                }
+            }
+        }
+    }
+    let mut ops_iter = singles.into_iter();
+    loop {
+        let batch: Vec<Op> = ops_iter.by_ref().take(GROUP).collect();
+        if batch.is_empty() {
+            break;
+        }
+        let _busy = Busy::begin();
+        let mut costed = Costed::begin(count_pages.then_some(batch.len()));
+        let mut physical = physical();
+        if let Some(costed) = &mut costed {
+            costed.waited = costed.started.elapsed().as_nanos() as u64;
+        }
+        let _changing = victory_gpu::title_memory_remapping();
+        ok &= change(&mut physical, batch);
     }
     ok
 }
@@ -1359,37 +1563,20 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
 /// the title's or the host refuses one.
 fn scatter(wanted: &[(usize, usize)]) -> bool {
     let mut ok = true;
-    let mut at = 0;
-    while at < wanted.len() {
-        let _busy = Busy::begin();
-        let mut costed = Costed::begin(None);
-        let mut ops: Vec<Op> = Vec::new();
-        let mut physical = physical();
-        if let Some(costed) = &mut costed {
-            costed.waited = costed.started.elapsed().as_nanos() as u64;
-        }
-        {
-            let table = page_table();
-            let mut touched = std::collections::HashSet::new();
-            for &(to, page) in &wanted[at..] {
-                if ops.len() == GROUP || !touched.insert(to) {
-                    break;
-                }
-                let slice = table.pages.get(&page).cloned();
-                if page != 0 && slice.is_none() {
-                    tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
-                    ok = false;
-                }
-                ops.push(Op::new(to, slice));
-                at += 1;
+    let todo: BTreeMap<usize, Option<Slice>> = {
+        let table = page_table();
+        let mut dedup: BTreeMap<usize, Option<Slice>> = BTreeMap::new();
+        for &(to, page) in wanted {
+            let slice = (page != 0).then(|| table.pages.get(&page).cloned()).flatten();
+            if page != 0 && slice.is_none() {
+                tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
+                ok = false;
             }
+            dedup.insert(to, slice);
         }
-        if let Some(costed) = &mut costed {
-            costed.pages = Some(ops.len());
-        }
-        let _changing = victory_gpu::title_memory_remapping();
-        ok &= change(&mut physical, ops);
-    }
+        dedup
+    };
+    ok &= apply_changes(todo, true);
     ok
 }
 
@@ -1432,9 +1619,10 @@ const WIDE: usize = 16;
 /// `VICTORY_MAP_THREADS` as a number; `None`: by how much there is to map.
 fn asked_threads() -> Option<usize> {
     static ASKED: LazyLock<Option<usize>> = LazyLock::new(|| {
+        let default = if on_wine() { 1 } else { 8 };
         match std::env::var("VICTORY_MAP_THREADS") {
             Ok(v) if v.trim() == "auto" => None,
-            v => Some(v.ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8).clamp(1, 32)),
+            v => Some(v.ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default).clamp(1, 32)),
         }
     });
     *ASKED
@@ -1497,26 +1685,44 @@ struct Op {
     slice: Option<Slice>,
     /// A view of this page alone is there, to be unmapped.
     had: bool,
+    /// Whether the view being replaced at `at` is a private `VirtualAlloc2` allocation.
+    had_private: bool,
+    /// Map the new page as an un-aliased private `VirtualAlloc2` allocation on Wine.
+    use_private: bool,
+    /// Copy non-zero section contents into the new private page after allocation.
+    copy_from_section: bool,
     /// The placeholder is the page's own (or will be, after the unmapping).
     own: bool,
 }
 
 impl Op {
     fn new(at: usize, slice: Option<Slice>) -> Op {
-        Op { at, slice, had: false, own: false }
+        Op {
+            at,
+            slice,
+            had: false,
+            had_private: false,
+            use_private: false,
+            copy_from_section: false,
+            own: false,
+        }
     }
 
     /// The system calls; whether the host did as asked.
     fn run(&self) -> bool {
         if self.had {
-            // SAFETY: a view we mapped; it becomes a placeholder again.
-            let gone = counted(Call::Unmap, || unsafe {
-                UnmapViewOfFile2(
-                    GetCurrentProcess(),
-                    MEMORY_MAPPED_VIEW_ADDRESS { Value: self.at as *mut c_void },
-                    MEM_PRESERVE_PLACEHOLDER,
-                )
-            });
+            let gone = if self.had_private {
+                i32::from(private_unmap_sys(self.at))
+            } else {
+                // SAFETY: a view we mapped; it becomes a placeholder again.
+                counted(Call::Unmap, || unsafe {
+                    UnmapViewOfFile2(
+                        GetCurrentProcess(),
+                        MEMORY_MAPPED_VIEW_ADDRESS { Value: self.at as *mut c_void },
+                        MEM_PRESERVE_PLACEHOLDER,
+                    )
+                })
+            };
             if gone == 0 {
                 return false;
             }
@@ -1524,7 +1730,12 @@ impl Op {
         let Some(slice) = &self.slice else {
             return true;
         };
-        show(self.at, PAGE, slice, self.own)
+        if self.use_private {
+            show_private(self.at, self.own)
+                && (!self.copy_from_section || copy_section_page_to(self.at, slice))
+        } else {
+            show(self.at, PAGE, slice, self.own)
+        }
     }
 }
 
@@ -1533,6 +1744,14 @@ impl Op {
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    let mut slice_counts: HashMap<(usize, usize), usize> = HashMap::new();
+    for op in &ops {
+        if let Some(slice) = &op.slice {
+            *slice_counts
+                .entry((Arc::as_ptr(&slice.section) as usize, slice.index))
+                .or_default() += 1;
+        }
+    }
     for op in &mut ops {
         let there = physical
             .views
@@ -1544,8 +1763,16 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             Some((base, PAGE)) if base == op.at => {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
                     shown_mut().forget(op.at, size, &slice);
+                    if physical.privates.remove(&op.at) {
+                        save_private_to_section(op.at, &slice);
+                        slice.section.set_private(slice.index, false);
+                        op.had_private = true;
+                    } else {
+                        victory_gpu::title_memory_unmapping(op.at, PAGE);
+                    }
+                } else {
+                    victory_gpu::title_memory_unmapping(op.at, PAGE);
                 }
-                victory_gpu::title_memory_unmapping(op.at, PAGE);
                 physical.holes.remove(&op.at);
                 (op.had, op.own) = (true, lean());
             }
@@ -1567,12 +1794,36 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             op.own = true;
         }
     }
+    for op in &mut ops {
+        let Some(slice) = &op.slice else {
+            continue;
+        };
+        let multi_in_batch = slice_counts
+            .get(&(Arc::as_ptr(&slice.section) as usize, slice.index))
+            .is_some_and(|&n| n > 1);
+        if slice.section.is_private(slice.index) {
+            for va in shown_vas(slice) {
+                promote_private_at(physical, va);
+            }
+        }
+        let active_write = slice.section.active_writes.load(Ordering::Acquire) > 0;
+        if private_enabled() && !multi_in_batch && !active_write && !has_shown(slice) {
+            op.use_private = true;
+            op.copy_from_section = slice.section.has_section_data(slice.index);
+        } else {
+            slice.section.mark_section_data(slice.index);
+        }
+    }
     let done = pool::all(ops);
     let mut ok = true;
     for (op, done) in done {
         match op.slice {
             Some(slice) if done => {
                 // As in `map`.
+                if op.use_private {
+                    slice.section.set_private(slice.index, true);
+                    physical.privates.insert(op.at);
+                }
                 shown_mut().note(op.at, PAGE, &slice);
                 victory_gpu::title_memory_remapped(op.at, PAGE);
                 victory_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
@@ -1700,18 +1951,351 @@ mod pool {
             .ops
             .iter()
             .map(|(op, done)| {
-                let op = Op { at: op.at, slice: op.slice.clone(), had: op.had, own: op.own };
+                let op = Op {
+                    at: op.at,
+                    slice: op.slice.clone(),
+                    had: op.had,
+                    had_private: op.had_private,
+                    use_private: op.use_private,
+                    copy_from_section: op.copy_from_section,
+                    own: op.own,
+                };
                 (op, done.load(Ordering::Acquire))
             })
             .collect()
     }
 }
 
+/// Maximum contiguous view length built by merging adjacent views across calls.
+const COALESCE_CAP: usize = 256 * PAGE;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlaceholderState {
+    KnownWhole,
+    NeedsSplit,
+    NeedsCoalesce,
+}
+
+fn can_merge_left(p_base: usize, p_len: usize, p_slice: &Slice, base: usize, len: usize, slice: &Slice) -> bool {
+    p_base + p_len == base
+        && Arc::ptr_eq(&p_slice.section, &slice.section)
+        && p_slice.index + p_len / PAGE == slice.index
+        && p_len + len <= COALESCE_CAP
+}
+
+fn can_merge_right(n_base: usize, n_len: usize, n_slice: &Slice, base: usize, len: usize, slice: &Slice) -> bool {
+    base + len == n_base
+        && Arc::ptr_eq(&slice.section, &n_slice.section)
+        && slice.index + len / PAGE == n_slice.index
+        && len + n_len <= COALESCE_CAP
+}
+
+fn has_coalesce_neighbor(physical: &Physical, start: usize, slice: &Slice) -> bool {
+    physical
+        .views
+        .range(..start)
+        .next_back()
+        .is_some_and(|(&pb, &(pl, ref ps))| can_merge_left(pb, pl, ps, start, PAGE, slice))
+        || physical
+            .views
+            .range(start + PAGE..)
+            .next()
+            .is_some_and(|(&nb, &(nl, ref ns))| can_merge_right(nb, nl, ns, start, PAGE, slice))
+}
+
+fn shown_vas(slice: &Slice) -> Vec<usize> {
+    SHOWN
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .at(slice)
+        .into_iter()
+        .map(|(at, _)| at)
+        .collect()
+}
+
+fn has_shown(slice: &Slice) -> bool {
+    !SHOWN
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .at(slice)
+        .is_empty()
+}
+
+fn private_unmap_sys(at: usize) -> bool {
+    // SAFETY: `at` is an active private placeholder replacement of `PAGE` bytes.
+    counted(Call::Unmap, || unsafe {
+        VirtualFree(at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
+    }) != 0
+}
+
+fn show_private(at: usize, own: bool) -> bool {
+    let alloc = || {
+        // SAFETY: `[at, at + PAGE)` is a `PAGE`-sized placeholder.
+        counted(Call::Map, || unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                at as *const c_void,
+                PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        })
+    };
+    if !own {
+        split(at, PAGE);
+    }
+    let mut view = alloc();
+    if view as usize != at {
+        split(at, PAGE);
+        view = alloc();
+    }
+    view as usize == at
+}
+
+fn copy_section_page_to(at: usize, slice: &Slice) -> bool {
+    if let Some(src) = slice.section.window(slice.index, 1) {
+        // SAFETY: `src..src+PAGE` is committed section memory and `at..at+PAGE` is writable private memory.
+        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, at as *mut u8, PAGE) };
+        true
+    } else if let Some(mut view) = View::map(slice, 1) {
+        // SAFETY: `at..at+PAGE` is writable private memory of `PAGE` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(view.bytes().as_ptr(), at as *mut u8, PAGE) };
+        true
+    } else {
+        tracing::warn!(at = format_args!("{at:#x}"), "failed to seed private page from section");
+        false
+    }
+}
+
+fn private_enabled() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        on_wine() && std::env::var_os("VICTORY_XMEM_PRIVATE").is_some_and(|v| v == "1")
+    });
+    *ON
+}
+
+fn save_private_to_section(at: usize, slice: &Slice) {
+    victory_gpu::title_memory_unmapping(at, PAGE);
+    // SAFETY: `at..at+PAGE` is readable private memory owned by `physical` lock; GPU readers drained above.
+    let non_zero = unsafe {
+        std::slice::from_raw_parts(at as *const u64, PAGE / size_of::<u64>())
+            .iter()
+            .any(|&w| w != 0)
+    };
+    if !non_zero && !slice.section.has_section_data(slice.index) {
+        return;
+    }
+    if non_zero {
+        slice.section.mark_section_data(slice.index);
+    }
+    // SAFETY: `at..at+PAGE` is readable source memory of one physical page.
+    let src = unsafe { std::slice::from_raw_parts(at as *const u8, PAGE) };
+    if let Some(dst) = slice.section.window(slice.index, 1) {
+        // SAFETY: `dst..dst+PAGE` is committed section memory for `slice`.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst as *mut u8, PAGE) };
+    } else if let Some(mut view) = View::map(slice, 1) {
+        view.bytes().copy_from_slice(src);
+    } else {
+        tracing::warn!(at = format_args!("{at:#x}"), "failed to flush private page to section");
+    }
+}
+
+fn promote_private_at(physical: &mut Physical, at: usize) {
+    if !physical.privates.remove(&at) {
+        return;
+    }
+    let Some((size, slice)) = physical.views.remove(&at) else {
+        return;
+    };
+    shown_mut().forget(at, size, &slice);
+    save_private_to_section(at, &slice);
+    slice.section.set_private(slice.index, false);
+    slice.section.mark_section_data(slice.index);
+    if !private_unmap_sys(at) {
+        return;
+    }
+    if show_with(at, PAGE, &slice, PlaceholderState::KnownWhole) {
+        shown_mut().note(at, PAGE, &slice);
+        victory_gpu::title_memory_remapped(at, PAGE);
+        victory_gpu::title_memory_view(at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
+        physical.views.insert(at, (PAGE, slice));
+    }
+}
+
+fn ensure_section_runs(runs: &[(Slice, usize)]) -> SectionWriteGuard {
+    let mut active: Vec<Arc<Section>> = Vec::with_capacity(runs.len());
+    let mut to_promote: Vec<(Arc<Section>, usize)> = Vec::new();
+    for (slice, n) in runs {
+        if !active.iter().any(|s| Arc::ptr_eq(s, &slice.section)) {
+            slice.section.active_writes.fetch_add(1, Ordering::AcqRel);
+            active.push(slice.section.clone());
+        }
+        for idx in slice.index..slice.index + *n {
+            slice.section.mark_section_data(idx);
+            if slice.section.is_private(idx) {
+                to_promote.push((slice.section.clone(), idx));
+            }
+        }
+    }
+    if !to_promote.is_empty() {
+        let mut phys = physical();
+        let _changing = victory_gpu::title_memory_remapping();
+        for (section, idx) in to_promote {
+            if section.is_private(idx) {
+                let s = Slice { section, index: idx };
+                for va in shown_vas(&s) {
+                    promote_private_at(&mut phys, va);
+                }
+            }
+        }
+    }
+    SectionWriteGuard(active)
+}
+
+fn map_private(physical: &mut Physical, base: usize, slice: Slice, state: PlaceholderState) -> bool {
+    physical.holes.retain(|&h, _| h < base || h >= base + PAGE);
+    let own = state == PlaceholderState::KnownWhole
+        || (state == PlaceholderState::NeedsSplit && physical.holes.get(&base) == Some(&PAGE) && lean());
+    if !show_private(base, own) {
+        return false;
+    }
+    if slice.section.has_section_data(slice.index) && !copy_section_page_to(base, &slice) {
+        private_unmap_sys(base);
+        return false;
+    }
+    slice.section.set_private(slice.index, true);
+    physical.privates.insert(base);
+    shown_mut().note(base, PAGE, &slice);
+    victory_gpu::title_memory_remapped(base, PAGE);
+    victory_gpu::title_memory_view(base, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    physical.views.insert(base, (PAGE, slice));
+    true
+}
+
+/// Unmaps an exact existing view at `at` without touching adjacent placeholders.
+fn unmap_exact_neighbor(physical: &mut Physical, at: usize) -> Option<(usize, Slice)> {
+    let (size, slice) = physical.views.remove(&at)?;
+    shown_mut().forget(at, size, &slice);
+    if physical.privates.remove(&at) {
+        save_private_to_section(at, &slice);
+        slice.section.set_private(slice.index, false);
+        let gone = private_unmap_sys(at);
+        if !gone {
+            slice.section.set_private(slice.index, true);
+            physical.privates.insert(at);
+            shown_mut().note(at, size, &slice);
+            victory_gpu::title_memory_remapped(at, size);
+            victory_gpu::title_memory_view(at, size, slice.section.handle as usize, (slice.index * PAGE) as u64);
+            physical.views.insert(at, (size, slice));
+            return None;
+        }
+        return Some((size, slice));
+    }
+    victory_gpu::title_memory_unmapping(at, size);
+    // SAFETY: `at..at+size` is an exact view mapped by us.
+    let gone = counted(Call::Unmap, || unsafe {
+        UnmapViewOfFile2(
+            GetCurrentProcess(),
+            MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void },
+            MEM_PRESERVE_PLACEHOLDER,
+        )
+    });
+    if gone == 0 {
+        shown_mut().note(at, size, &slice);
+        victory_gpu::title_memory_remapped(at, size);
+        victory_gpu::title_memory_view(at, size, slice.section.handle as usize, (slice.index * PAGE) as u64);
+        physical.views.insert(at, (size, slice));
+        return None;
+    }
+    Some((size, slice))
+}
+
+/// Maps `[base, base + len)` with `slice`, coalescing with contiguous left/right neighbor views
+/// when doing so avoids accumulating fragmented single-page views (notably on Wine).
+fn map_coalesced(
+    physical: &mut Physical,
+    mut base: usize,
+    mut len: usize,
+    mut slice: Slice,
+    state: PlaceholderState,
+) -> bool {
+    let left_base = physical
+        .views
+        .range(..base)
+        .next_back()
+        .and_then(|(&pb, &(pl, ref ps))| can_merge_left(pb, pl, ps, base, len, &slice).then_some(pb));
+    let left_extra = left_base.and_then(|pb| physical.views.get(&pb)).map_or(0, |&(pl, _)| pl);
+    let right_base = physical
+        .views
+        .range(base + len..)
+        .next()
+        .and_then(|(&nb, &(nl, ref ns))| {
+            (can_merge_right(nb, nl, ns, base, len, &slice) && left_extra + len + nl <= COALESCE_CAP)
+                .then_some(nb)
+        });
+    if left_base.is_none() && right_base.is_none() {
+        if private_enabled()
+            && len == PAGE
+            && slice.section.active_writes.load(Ordering::Acquire) == 0
+            && !has_shown(&slice)
+        {
+            return map_private(physical, base, slice, state);
+        }
+        return map_with(physical, base, len, slice, state);
+    }
+    // Isolate `[base, base + len)` from any unsplit tail placeholder before unmapping neighbors.
+    if state == PlaceholderState::NeedsSplit && physical.holes.get(&base) != Some(&len) {
+        split(base, len);
+    }
+    let mut coalesced = false;
+    if let Some(pb) = left_base
+        && let Some((pl, ps)) = unmap_exact_neighbor(physical, pb)
+    {
+        base = pb;
+        len += pl;
+        slice = ps;
+        coalesced = true;
+    }
+    if let Some(nb) = right_base
+        && let Some((nl, _)) = unmap_exact_neighbor(physical, nb)
+    {
+        len += nl;
+        coalesced = true;
+    }
+    let next_state = if coalesced { PlaceholderState::NeedsCoalesce } else { state };
+    map_with(physical, base, len, slice, next_state)
+}
+
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
-    let own = physical.holes.remove(&base) == Some(len) && lean();
-    if !show(base, len, &slice, own) {
+    let own = physical.holes.get(&base) == Some(&len) && lean();
+    map_with(physical, base, len, slice, if own { PlaceholderState::KnownWhole } else { PlaceholderState::NeedsSplit })
+}
+
+fn map_with(
+    physical: &mut Physical,
+    base: usize,
+    len: usize,
+    slice: Slice,
+    state: PlaceholderState,
+) -> bool {
+    for idx in slice.index..slice.index + len / PAGE {
+        slice.section.mark_section_data(idx);
+        if slice.section.is_private(idx) {
+            let s = Slice {
+                section: slice.section.clone(),
+                index: idx,
+            };
+            for va in shown_vas(&s) {
+                promote_private_at(physical, va);
+            }
+        }
+    }
+    physical.holes.retain(|&h, _| h < base || h >= base + len);
+    if !show_with(base, len, &slice, state) {
         return false;
     }
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
@@ -1739,9 +2323,18 @@ fn split(base: usize, len: usize) {
     });
 }
 
-/// The system calls of [`map`]; `own`: the placeholder at `base` is `len`
-/// long already.
 fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
+    show_with(
+        base,
+        len,
+        slice,
+        if own { PlaceholderState::KnownWhole } else { PlaceholderState::NeedsSplit },
+    )
+}
+
+/// The system calls of [`map`], handling already-split, unsplit, or multi-placeholder ranges.
+fn show_with(base: usize, len: usize, slice: &Slice, state: PlaceholderState) -> bool {
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     let map_view = || {
         // SAFETY: maps the section over a placeholder; acts only on one.
         counted(Call::Map, || unsafe {
@@ -1758,10 +2351,43 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
             )
         })
     };
-    let mut view = if own { map_view() } else { MEMORY_MAPPED_VIEW_ADDRESS { Value: std::ptr::null_mut() } };
-    if view.Value as usize != base {
+    let mut view = match state {
+        PlaceholderState::KnownWhole => map_view(),
+        PlaceholderState::NeedsSplit => {
+            split(base, len);
+            map_view()
+        }
+        PlaceholderState::NeedsCoalesce if len > PAGE => {
+            counted(Call::Split, || unsafe {
+                VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
+            });
+            map_view()
+        }
+        PlaceholderState::NeedsCoalesce => map_view(),
+    };
+    if view.Value as usize != base && state == PlaceholderState::NeedsCoalesce {
         split(base, len);
         view = map_view();
+    }
+    if view.Value as usize != base && len > PAGE {
+        if state != PlaceholderState::NeedsCoalesce {
+            // Adjacent unmaps may leave adjacent smaller placeholders that must coalesce before mapping a run.
+            // SAFETY: acts only on placeholders covering `[base, base + len)`.
+            counted(Call::Split, || unsafe {
+                VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
+            });
+            view = map_view();
+        }
+        if view.Value as usize != base {
+            for k in (0..len).step_by(PAGE) {
+                split(base + k, PAGE);
+            }
+            // SAFETY: as above; all pages in `[base, base + len)` were split to single-page placeholders.
+            counted(Call::Split, || unsafe {
+                VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
+            });
+            view = map_view();
+        }
     }
     if view.Value as usize != base {
         tracing::warn!(
@@ -1867,6 +2493,15 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             continue;
         };
         shown_mut().forget(at, size, &slice);
+        if physical.privates.remove(&at) {
+            save_private_to_section(at, &slice);
+            slice.section.set_private(slice.index, false);
+            let gone = private_unmap_sys(at);
+            if gone && at >= base && at + size <= end {
+                physical.holes.insert(at, size);
+            }
+            continue;
+        }
         if at < base || at + size > end {
             // Parts of it stay, and are mapped again below.
             victory_gpu::title_memory_splitting(at, size);
@@ -2686,5 +3321,121 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn sequential_single_page_mappings_coalesce_into_one_view() {
+        const N: usize = 8;
+        let pages = allocate(N);
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            N * PAGE,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            GRAPHICS,
+            PAGE_NOACCESS,
+        ) as usize;
+        assert_ne!(base, 0);
+        for (i, &p) in pages.iter().enumerate() {
+            let at = (base + i * PAGE) as *mut c_void;
+            assert_eq!(XMemMapPhysicalPages(at, 1, &p), at);
+            // SAFETY: page `i` is mapped read-write.
+            unsafe { at.cast::<usize>().write(i + 1) };
+        }
+        {
+            let phys = physical();
+            let views: Vec<(usize, usize)> = phys
+                .views
+                .range(base..base + N * PAGE)
+                .map(|(&a, &(sz, _))| (a, sz))
+                .collect();
+            assert_eq!(views, vec![(base, N * PAGE)], "adjacent single-page calls must coalesce into one view");
+        }
+        for i in 0..N {
+            // SAFETY: entire coalesced view is readable.
+            let got = unsafe { ((base + i * PAGE) as *const usize).read() };
+            assert_eq!(got, i + 1);
+        }
+        // Unmap the middle page, then verify re-mapping it re-coalesces cleanly.
+        let mid = (base + 3 * PAGE) as *mut c_void;
+        assert_eq!(XMemMapPhysicalPages(mid, 1, std::ptr::null()), mid);
+        assert_eq!(XMemMapPhysicalPages(mid, 1, &pages[3]), mid);
+        {
+            let phys = physical();
+            let views: Vec<(usize, usize)> = phys
+                .views
+                .range(base..base + N * PAGE)
+                .map(|(&a, &(sz, _))| (a, sz))
+                .collect();
+            assert_eq!(views, vec![(base, N * PAGE)]);
+        }
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, N, std::ptr::null()), base as *mut c_void);
+        assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn private_single_pages_promote_for_dstorage_aliasing_and_unmap() {
+        let pages = allocate(4);
+        let reserve = |n: usize| {
+            XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                n * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                GRAPHICS,
+                PAGE_NOACCESS,
+            ) as usize
+        };
+        let va_base = reserve(8);
+        assert_ne!(va_base, 0);
+        let scatter_at = [(va_base) as *mut c_void, (va_base + 2 * PAGE) as *mut c_void, (va_base + 4 * PAGE) as *mut c_void];
+        // Non-adjacent pages via scatter -> routed through `apply_changes` -> `Private` when enabled.
+        assert_eq!(XMemMapPhysicalPagesScatter(scatter_at.as_ptr(), 3, pages.as_ptr()), 1);
+        if private_enabled() {
+            let phys = physical();
+            assert!(
+                scatter_at.iter().all(|&a| phys.privates.contains(&(a as usize))),
+                "non-adjacent single pages should use private backing when enabled"
+            );
+        }
+        // 1) Write to page 0, unmap, and remap elsewhere -> contents preserved via `save_private_to_section`.
+        // SAFETY: mapped RW page.
+        unsafe { (scatter_at[0] as *mut usize).write(0xDEAD_BEEF_1234_5678) };
+        assert_eq!(XMemMapPhysicalPages(scatter_at[0], 1, std::ptr::null()), scatter_at[0]);
+        assert_eq!(
+            XMemMapPhysicalPages((va_base + 6 * PAGE) as *mut c_void, 1, &pages[0]),
+            (va_base + 6 * PAGE) as *mut c_void
+        );
+        // SAFETY: remapped page.
+        assert_eq!(unsafe { ((va_base + 6 * PAGE) as *const usize).read() }, 0xDEAD_BEEF_1234_5678);
+
+        // 2) Alias page 1 at another VA -> promotes first mapping so writes synchronize.
+        let alias_target = (va_base + 7 * PAGE) as *mut c_void;
+        assert_eq!(XMemMapPhysicalPagesScatter([alias_target].as_ptr(), 1, &pages[1]), 1);
+        // SAFETY: both VAs alias `pages[1]` via promoted section views.
+        unsafe { (scatter_at[1] as *mut u32).write(0xCAFE_BABE) };
+        assert_eq!(unsafe { (alias_target as *const u32).read() }, 0xCAFE_BABE);
+
+        // 3) DirectStorage write (`write_physical`) to page 2 while privately mapped -> promotes so VA sees it.
+        assert!(write_physical(&[pages[2]], 128, b"VICTORY_DSTORAGE"));
+        // SAFETY: `scatter_at[2]` is promoted to section view.
+        let got = unsafe { std::slice::from_raw_parts((scatter_at[2] as *const u8).add(128), 16) };
+        assert_eq!(got, b"VICTORY_DSTORAGE");
+
+        // 4) DirectStorage write BEFORE first mapping (`page 3` unmapped) -> still maps as Private on Wine & seeds bytes.
+        let extra = allocate(1);
+        assert!(write_physical(&[extra[0]], 256, b"PRELOADED_TILE"));
+        let seed_va = (va_base + 5 * PAGE) as *mut c_void;
+        assert_eq!(XMemMapPhysicalPagesScatter([seed_va].as_ptr(), 1, extra.as_ptr()), 1);
+        if private_enabled() {
+            assert!(physical().privates.contains(&(seed_va as usize)), "preloaded un-aliased page should use Private backing");
+        }
+        // SAFETY: `seed_va` contains seeded section bytes.
+        let got2 = unsafe { std::slice::from_raw_parts((seed_va as *const u8).add(256), 14) };
+        assert_eq!(got2, b"PRELOADED_TILE");
+
+        for &a in &[scatter_at[1], scatter_at[2], (va_base + 6 * PAGE) as *mut c_void, alias_target, seed_va] {
+            assert_eq!(XMemMapPhysicalPages(a, 1, std::ptr::null()), a);
+        }
+        assert_eq!(XMemFreePhysicalPages(1, extra.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
 }

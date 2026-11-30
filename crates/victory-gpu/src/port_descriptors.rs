@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::{
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Read once, here: the switch of renderer port #2.
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_DESCRIPTORS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| crate::switch::opted_in("VICTORY_PORT_DESCRIPTORS"))
 }
 
 /// What the patched stores read (`victory_loader::descriptor_sites`,

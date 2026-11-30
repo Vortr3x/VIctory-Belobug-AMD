@@ -209,6 +209,7 @@ impl Detached {
     /// allocator delay: preventing dynamic slot exhaustion at ~10k draws/frame.
     pub(crate) fn release_tables(&mut self) {
         self._state.tables_done();
+        self.host.clear_finished_shadows();
     }
 }
 
@@ -238,8 +239,53 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// profile cpu-1), and the most upload memory they may keep
 /// between them (a list keeps scratch chunks over a reset only while lists
 /// do not share them, `VICTORY_SCRATCH_POOL=0`).
+/// Maximum idle host lists and scratch bytes kept between submissions.
+/// Wine/limited-RAM hosts keep far fewer lists because each vkd3d-proton list holds ~1.4 MiB.
 #[cfg(windows)]
-const IDLE_MOST: (usize, u64) = (512, 256 << 20);
+fn idle_most() -> (usize, u64) {
+    if crate::on_wine() || crate::residency::limited_host_ram() {
+        (48, 32 << 20)
+    } else {
+        (512, 256 << 20)
+    }
+}
+
+/// Drops excess idle command lists under memory pressure.
+#[cfg(windows)]
+pub(crate) fn trim_idle() {
+    const KEEP_LISTS: usize = 16;
+    const KEEP_BYTES: u64 = 16 << 20;
+    let dropped: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = 0usize;
+        let mut bytes = 0u64;
+        for entry in &idle.0 {
+            if kept >= KEEP_LISTS || bytes.saturating_add(entry.1) > KEEP_BYTES {
+                break;
+            }
+            kept += 1;
+            bytes += entry.1;
+        }
+        let dropped = idle.0.split_off(kept);
+        idle.1 = bytes;
+        dropped
+    };
+    drop(dropped);
+    thin::trim_backs();
+}
+
+/// Drops a boxed back list created by `thin` when the `BACKS` pool is full or emptied.
+#[cfg(windows)]
+pub(super) fn release_back(list: This) {
+    list_release(list);
+}
+
+/// Whether `this` currently holds a host command list.
+#[cfg(windows)]
+pub(super) fn has_host(this: This) -> bool {
+    // SAFETY: `this` is one of our boxed `List`s when non-null.
+    !this.is_null() && unsafe { (*this.cast::<List>()).host.is_some() }
+}
 
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
@@ -280,7 +326,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        let (most_lists, most_bytes) = idle_most();
+        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= most_lists {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -288,7 +335,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < most_lists && idle.1 + bytes <= most_bytes {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         }
@@ -384,6 +431,13 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// the second naming is dropped (logged once).
 #[cfg(windows)]
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+    detach_parts_with(lists, true)
+}
+
+/// [`detach_parts`] parameterized on whether each submitted list retains a fresh host list
+/// (`false` for one-shot `thin` recordings whose back list is discarded after unfolding).
+#[cfg(windows)]
+pub(crate) fn detach_parts_with(lists: &[This], refill_host: bool) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its one host list is (entry, place), or none
     // for a list of several parts.
@@ -404,16 +458,21 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let host = if refill_host {
+            let Some(fresh) = fresh_list() else {
+                continue;
+            };
+            // A new host list is open; the title's next call on its list is a
+            // reset, which wants it closed.
+            fresh.close();
+            list.host.replace(fresh)
+        } else {
+            list.host.take()
+        };
+        let Some(host) = host else {
             continue;
         };
         let earlier = std::mem::take(&mut list.earlier);
@@ -466,6 +525,12 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 /// its next reset: what was taken, and which of them run in what order.
 #[cfg(windows)]
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+    detach_with(lists, true)
+}
+
+/// [`detach`] parameterized on whether each submitted list receives a replacement host list.
+#[cfg(windows)]
+pub(crate) fn detach_with(lists: &[This], refill_host: bool) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<(This, Detached)> = Vec::new();
     let mut order = Vec::new();
     for &this in lists {
@@ -476,17 +541,22 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let host = if refill_host {
+                let Some(fresh) = fresh_list() else {
+                    continue;
+                };
+                // A new host list is open; the title's next call on its list is a
+                // reset, which wants it closed.
+                fresh.close();
+                (*list).host.replace(fresh)
+            } else {
+                (*list).host.take()
+            };
+            let Some(host) = host else {
                 continue;
             };
             let uploads =
@@ -583,8 +653,32 @@ fn new_list(
     object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
 }
 
+/// A `List` backing a `thin` worker recording, drawing its host list from `IDLE` first.
+#[cfg(windows)]
+fn boxed_back(kind: u32) -> Box<List> {
+    let mut list = boxed_raw(kind, std::ptr::null(), true);
+    list.object = Object::new(if crate::device::newer() { &NEWER_LIST_FUNCTIONS } else { &LIST_FUNCTIONS });
+    list.host = fresh_list();
+    list
+}
+
 /// A list; with `thin` one whose calls are written down (it has no host list).
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
+    let mut list = boxed_raw(kind, pipeline, thin);
+    #[cfg(windows)]
+    if !thin {
+        list.host = crate::host::host().and_then(|h| match h.new_list() {
+            Ok(list) => Some(list),
+            Err(e) => {
+                tracing::warn!(error = %e, "no host command list");
+                None
+            }
+        });
+    }
+    list
+}
+
+fn boxed_raw(kind: u32, pipeline: This, thin: bool) -> Box<List> {
     #[cfg(not(windows))]
     let _ = thin;
     let list = Box::new(List {
@@ -607,13 +701,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
-            }
-        }),
+        host: None,
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -1452,7 +1540,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             with_state(this, |_, state| state.copied());
             return;
         }
-        list.defer(move || {
+        list.defer_write_range(dst as usize, len, move || {
             if crate::texture::committed(src as *const u8, len)
                 && crate::texture::committed(dst as *const u8, len)
             {

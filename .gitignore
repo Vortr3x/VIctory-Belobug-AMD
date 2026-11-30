@@ -70,6 +70,14 @@
 *.7z
 *.rar
 
+# vkd3d-proton's own pipeline cache (written into the working directory)
+/vkd3d-proton.cache*
+/vkd3d-proton.cache.*
+
+# Local run logs and session notes (paths, metrics, no game data)
+*.log
+/HANDOFF.md
+
 # Editor / OS noise
 .vs/
 .idea/

@@ -66,6 +66,7 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| match std::env::var("VICTORY_CARD_AWAKE").as_deref() {
         Ok("1") => Mode::On,
         Ok("turns") => Mode::ByTurns,
+        Err(_) if crate::switch::on_wine_runtime() => Mode::On,
         _ => Mode::Off,
     })
 }

@@ -474,6 +474,10 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
+thread_local! {
+    static REPORTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passes valid exception pointers.
@@ -489,9 +493,19 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.
-    if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
+    let code = unsafe { (*(*info).ExceptionRecord).ExceptionCode };
+    if FATAL.contains(&code) {
+        if code == EXCEPTION_STACK_OVERFLOW {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        if REPORTING.with(|r| r.replace(true)) {
+            let at = unsafe { (*(*info).ExceptionRecord).ExceptionAddress as usize };
+            eprintln!("VIctory: nested exception {code:#010x} at {at:#x} inside crash report");
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         // SAFETY: as above.
         unsafe { report("first-chance exception", info, false) };
+        REPORTING.with(|r| r.set(false));
     }
     EXCEPTION_CONTINUE_SEARCH
 }

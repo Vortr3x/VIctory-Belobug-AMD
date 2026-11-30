@@ -232,10 +232,14 @@ unsafe extern "system" fn compiler_crashed(
 ) -> i32 {
     use windows_sys::Win32::System::Threading::{SetEvent, Sleep};
     const ACCESS_VIOLATION: i32 = 0xc000_0005_u32 as i32;
+    const STACK_OVERFLOW: i32 = 0xc000_00fd_u32 as i32;
     const CONTINUE_SEARCH: i32 = 0;
     // SAFETY: the system passes a live record.
     let record = unsafe { &*(*info).ExceptionRecord };
-    if record.ExceptionCode != ACCESS_VIOLATION || record.NumberParameters < 2 || record.ExceptionInformation[1] >= 0x10000 {
+    let null_av = record.ExceptionCode == ACCESS_VIOLATION
+        && record.NumberParameters >= 2
+        && record.ExceptionInformation[1] < 0x10000;
+    if !null_av && record.ExceptionCode != STACK_OVERFLOW {
         return CONTINUE_SEARCH;
     }
     if !COMPILING.try_with(|c| c.get()).unwrap_or(false) {
@@ -246,7 +250,12 @@ unsafe extern "system" fn compiler_crashed(
         return CONTINUE_SEARCH;
     }
     let _ = COMPILING.try_with(|c| c.set(false));
-    FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
+    let fault_addr = if record.NumberParameters >= 2 {
+        record.ExceptionInformation[1] as u64
+    } else {
+        0
+    };
+    FAULT_ADDR[slot].store(fault_addr, Ordering::Relaxed);
     #[cfg(target_arch = "x86_64")]
     // SAFETY: the system passes a live context.
     FAULT_RIP[slot].store(unsafe { (*(*info).ContextRecord).Rip }, Ordering::Relaxed);
@@ -674,6 +683,10 @@ fn spawn_worker(screens_only: bool) -> bool {
     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
     let spawned = std::thread::Builder::new()
         .name(format!("victory-pipelines-{slot}"))
+        // Mesa RADV / vkd3d-proton shader compilation exceeds Wine's 2 MiB
+        // default stack on heavy compute pipelines (and 16 MiB was not
+        // enough for a few: they overflowed into the guard page).
+        .stack_size(64 << 20)
         .spawn(move || {
             WORKER_SLOT.set(slot);
             // Below the title's own threads (loading, recording),
@@ -683,6 +696,8 @@ fn spawn_worker(screens_only: bool) -> bool {
             // SAFETY: a plain call on our own thread.
             unsafe {
                 use windows::Win32::System::Threading::*;
+                let mut guarantee: u32 = 128 << 10;
+                let _ = SetThreadStackGuarantee(&raw mut guarantee);
                 let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
                 let _ = SetThreadPriority(GetCurrentThread(), priority);
             }

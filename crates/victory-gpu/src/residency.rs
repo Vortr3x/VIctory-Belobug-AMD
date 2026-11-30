@@ -16,10 +16,10 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 
 const MIB: u64 = 1 << 20;
 
-/// `VICTORY_RESIDENCY=1`: the memory budgets of this module (off by default).
+/// `VICTORY_RESIDENCY=1`: the memory budgets of this module (on by default under Wine, `0` disables).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::switch::on_wine_default("VICTORY_RESIDENCY"))
 }
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
@@ -59,6 +59,12 @@ pub(crate) fn upload_refused() -> bool {
     crate::host::coarse_ms() < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
 }
 
+fn effective_headroom(physical: u64, commit: u64) -> u64 {
+    // Under Wine/Linux, `ullAvailPageFile` includes host swap space while physical RAM
+    // exhaustion triggers kswapd thrashing long before swap fills.
+    if crate::on_wine() { physical.min(commit) } else { commit }
+}
+
 fn sample_commit(now: u64) -> u64 {
     let next = NEXT_COMMIT_SAMPLE.load(Ordering::Relaxed);
     if now >= next
@@ -67,7 +73,10 @@ fn sample_commit(now: u64) -> u64 {
             .is_ok()
         && let Some(status) = memory_status()
     {
-        AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
+        AVAILABLE_COMMIT.store(
+            effective_headroom(status.ullAvailPhys, status.ullAvailPageFile),
+            Ordering::Relaxed,
+        );
     }
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
 }
@@ -79,11 +88,16 @@ fn has_upload_reserve(commit: u64, bake: bool) -> bool {
     commit >= if bake { 256 * MIB } else { 512 * MIB }
 }
 
-fn has_growth_reserve(commit: u64, bake: bool) -> bool {
+fn has_growth_reserve_for(commit: u64, bake: bool, on_wine: bool) -> bool {
     // Growing a fresh 64 MiB upload block for speculative bindless prefetch
     // requires more headroom than reusing slices already committed inside the
     // staging pool.
-    commit >= if bake { 256 * MIB } else { 1024 * MIB }
+    let floor = if on_wine { 2048 * MIB } else { 1024 * MIB };
+    commit >= if bake { 256 * MIB } else { floor }
+}
+
+fn has_growth_reserve(commit: u64, bake: bool) -> bool {
+    has_growth_reserve_for(commit, bake, crate::on_wine())
 }
 
 /// Leave commit for game allocations and submissions already in flight while
@@ -129,6 +143,18 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
+fn next_pressure_for(was: bool, physical: u64, commit: u64, total_phys: u64) -> bool {
+    if crate::on_wine() && total_phys <= 20 * GIB {
+        if was {
+            physical < 5 * GIB || commit < 6 * GIB
+        } else {
+            physical <= 4 * GIB || commit <= 4 * GIB
+        }
+    } else {
+        next_pressure(was, physical, commit)
+    }
+}
+
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     if !on() {
@@ -138,7 +164,7 @@ pub(crate) fn refresh() {
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure_for(was, physical, commit, status.ullTotalPhys);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -175,7 +201,8 @@ pub(crate) fn critical_commit() -> bool {
         return false;
     }
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    let floor = if crate::on_wine() { 2048 * MIB } else { 1536 * MIB };
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < floor
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -205,8 +232,10 @@ mod tests {
         ] {
             assert_eq!(has_upload_reserve(commit, true), bake);
             assert_eq!(has_upload_reserve(commit, false), lookahead);
-            assert_eq!(has_growth_reserve(commit, false), growth);
+            assert_eq!(has_growth_reserve_for(commit, false, false), growth);
         }
+        assert!(!has_growth_reserve_for(1024 * MIB, false, true));
+        assert!(has_growth_reserve_for(2048 * MIB, false, true));
     }
 
     #[test]

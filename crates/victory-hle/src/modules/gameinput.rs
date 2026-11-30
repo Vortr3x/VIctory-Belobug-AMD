@@ -592,9 +592,10 @@ impl Hub {
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source, one_pad());
         hub.poll();
+        let interval = if cfg!(windows) { Duration::from_millis(16) } else { POLL };
         std::thread::spawn(move || {
             loop {
-                std::thread::sleep(POLL);
+                std::thread::sleep(interval);
                 hub.poll();
             }
         });
@@ -1363,6 +1364,7 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        cached_focus: Option<(Instant, usize)>,
         mouse_locked: bool,
         just_locked: bool,
         toggle_was_down: bool,
@@ -1389,6 +1391,19 @@ mod host {
                     let _ = PostMessageW(hwnd, WM_SETCURSOR, hwnd as usize, lparam);
                 }
             }
+        }
+
+        fn focus_hwnd(&mut self) -> Option<HWND> {
+            const FOCUS_RECHECK: Duration = Duration::from_millis(64);
+            let now = Instant::now();
+            if let Some((at, hwnd)) = self.cached_focus
+                && now.duration_since(at) < FOCUS_RECHECK
+            {
+                return (hwnd != 0).then_some(hwnd as HWND);
+            }
+            let hwnd = foreground_window();
+            self.cached_focus = Some((now, hwnd.map_or(0, |h| h as usize)));
+            hwnd
         }
 
         fn disarm_mouse(&mut self, hwnd: Option<HWND>, reason: &'static str) {
@@ -1438,7 +1453,7 @@ mod host {
             let mut down = scripted();
             #[cfg(not(feature = "diagnostics"))]
             let mut down = Vec::new();
-            if focused() {
+            if self.focus_hwnd().is_some() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
                 let held: Vec<u8> = (0x08..=0xFE_u8)
@@ -1470,11 +1485,12 @@ mod host {
         }
 
         fn mouse_pad(&mut self, active: bool) -> PadState {
+            let hwnd = self.focus_hwnd();
             if !gta_kbm() || !active {
-                self.disarm_mouse(foreground_window(), "stand-in inactive");
+                self.disarm_mouse(hwnd, "stand-in inactive");
                 return PadState::default();
             }
-            let Some(hwnd) = foreground_window() else {
+            let Some(hwnd) = hwnd else {
                 self.disarm_mouse(None, "focus lost");
                 return PadState::default();
             };
@@ -1641,11 +1657,6 @@ mod host {
             GetWindowThreadProcessId(hwnd, &mut process);
             (process == GetCurrentProcessId()).then_some(hwnd)
         }
-    }
-
-    /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
-        foreground_window().is_some()
     }
 
     /// Recenters the cursor at `(cx, cy)` and reads back its actual screen

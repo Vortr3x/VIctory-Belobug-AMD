@@ -305,7 +305,7 @@ const WINDOW_MOST: u64 = 64;
 /// before, at the next submission.
 fn windows() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_WINDOW").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::switch::on_wine_default("VICTORY_INDIRECT_WINDOW"))
 }
 
 /// Whether indirect executions of one record are clamped in batches
@@ -340,6 +340,7 @@ fn batches() -> u8 {
     *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
         Ok("0") => 0,
         Ok("2") => 2,
+        Err(_) if crate::switch::on_wine_runtime() => 2,
         _ => 1,
     })
 }
@@ -614,7 +615,7 @@ fn sweep_per_heap() -> bool {
 /// let go starts afresh (codec-d/cool_fox c64fc9b4).
 pub(crate) struct BufferSweep {
     passes: u64,
-    ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
+    ranges: HeapRanges<std::sync::Weak<crate::shadow::Shadow>>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
 }
@@ -938,11 +939,11 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let _ = found[n].set(looked);
     });
     for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
-        let range = shows.map(|(range, written)| {
+        let range = shows.map(|((shadow, from, to), written)| {
             if written {
-                unordered.push(range.clone());
+                unordered.push((shadow.clone(), from, to));
             }
-            range
+            (std::sync::Arc::downgrade(&shadow), from, to)
         });
         ranges.set(index, range);
     }
@@ -954,12 +955,19 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // Per host copy, the span its picked views cover.
     let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
     let mut views = 0u32;
-    for (shadow, from, to) in ranges.ranges() {
+    for (weak, from, to) in ranges.ranges() {
+        let key = weak.as_ptr() as usize;
+        if let Some(span) = spans.get_mut(&key) {
+            views += 1;
+            span.1 = span.1.min(*from);
+            span.2 = span.2.max(*to);
+            continue;
+        }
+        let Some(shadow) = weak.upgrade() else {
+            continue;
+        };
         views += 1;
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
+        spans.insert(key, (shadow, *from, *to));
     }
     let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
@@ -2277,7 +2285,6 @@ impl State {
             Some(mb) => mb << 20,
             None => {
                 let base = staging_budget_per_frame(memory.map(|[budget, ..]| budget));
-                // (`VICTORY_RESIDENCY=1` with 32 GiB of RAM or less: 128 MiB.)
                 if crate::residency::limited_host_ram() { base.min(128 << 20) } else { base }
             }
         };
@@ -2384,7 +2391,11 @@ impl State {
         // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
+        let (per_frame, span) = if catchup && on_time >= 1024 {
+            (per_frame * 3, span * 3)
+        } else {
+            (per_frame, span)
+        };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
@@ -2441,6 +2452,26 @@ impl State {
             // title paints all the time through another view of their pages
             // (all their blocks are shown at other addresses too), and each
             // was shown four frames late, over and over.
+            if !room {
+                let checked = host.texture_slot_checked(index);
+                let has_its_texture = reupload_when_full()
+                    && (checked.is_some()
+                        || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
+                if !has_its_texture {
+                    refused += 1;
+                    let most_refused = if full_card_pass() {
+                        host.texture_slot_held(index, write, frame + most);
+                        if crate::switch::on_wine_runtime() { 128 } else { 1024 }
+                    } else {
+                        if crate::switch::on_wine_runtime() { 64 } else { 256 }
+                    };
+                    if refused > most_refused {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            // Wait: if room is true or reupload_when_full is reloading an existing texture, check updates.
             let mut again_in = RECHECK_FRAMES[0];
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
                 if crate::texture::fingerprint(at, len) == print {

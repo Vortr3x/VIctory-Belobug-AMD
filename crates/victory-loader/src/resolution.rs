@@ -43,15 +43,55 @@ use crate::frame_rate::Patched;
 /// Sizes the title has a display mode for (its own list, +0x615c0c0).
 pub const MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
 
-/// `VICTORY_OUTPUT=<w>x<h>`: one of [`MODES`]. `None` if unset or not one
-/// (said why).
-pub fn asked_output() -> Option<(u32, u32)> {
-    let spec = std::env::var("VICTORY_OUTPUT").ok()?;
-    let size = parse_output(&spec);
-    if size.is_none() {
-        eprintln!("VIctory: VICTORY_OUTPUT={spec}: expected one of the title's modes: 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160");
+/// Whether this process is running under Wine (`ntdll.dll` exports `wine_get_version`).
+fn on_wine_runtime() -> bool {
+    #[cfg(all(windows, not(test)))]
+    {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *WINE.get_or_init(|| {
+            // SAFETY: plain module and symbol queries in `ntdll.dll`.
+            unsafe {
+                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            }
+        })
     }
-    size
+    #[cfg(not(all(windows, not(test))))]
+    false
+}
+
+/// Resolves the output size from an optional `VICTORY_OUTPUT` value, defaulting
+/// to `1280x720` on Wine when unset so 8 GiB hosts fit comfortably in VRAM.
+fn resolve_output(spec: Option<&str>, on_wine: bool) -> (Option<(u32, u32)>, bool) {
+    match spec {
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("native")
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed == "0"
+            {
+                return (None, false);
+            }
+            let size = parse_output(trimmed);
+            if size.is_none() {
+                eprintln!(
+                    "VIctory: VICTORY_OUTPUT={s}: expected one of the title's modes: 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160"
+                );
+            }
+            (size, false)
+        }
+        None if on_wine => (Some((1280, 720)), true),
+        None => (None, false),
+    }
+}
+
+/// `VICTORY_OUTPUT=<w>x<h>`: one of [`MODES`]. Defaults to `1280x720` on Wine
+/// unless explicitly set (`off`/`native` disables).
+pub fn asked_output() -> Option<(u32, u32)> {
+    let spec = std::env::var("VICTORY_OUTPUT").ok();
+    resolve_output(spec.as_deref(), on_wine_runtime()).0
 }
 
 pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
@@ -89,14 +129,42 @@ pub fn asked_ffx_scale() -> Option<f32> {
     scale
 }
 
+/// Resolves the upscaler from `VICTORY_UPSCALER`. On Wine when unset, selects
+/// the title's own upscaler (`6`) whenever output is not `1920x1080` so
+/// FidelityFX FSR4 does not abort with a `maxUpscaleSize` mismatch.
+fn resolve_upscaler(
+    spec: Option<&str>,
+    output: Option<(u32, u32)>,
+    ffx_scale: Option<f32>,
+    on_wine: bool,
+) -> Option<u32> {
+    match spec {
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("auto")
+                || trimmed.eq_ignore_ascii_case("default")
+            {
+                return None;
+            }
+            let kind = trimmed.parse::<u32>().ok().filter(|k| matches!(k, 6 | 7));
+            if kind.is_none() {
+                eprintln!("VIctory: VICTORY_UPSCALER={s}: expected 6 (the title's own) or 7 (FidelityFX)");
+            }
+            kind
+        }
+        None if on_wine && ffx_scale.is_none() && output != Some((1920, 1080)) => Some(6),
+        None => None,
+    }
+}
+
 /// `VICTORY_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX).
 pub fn asked_upscaler() -> Option<u32> {
-    let spec = std::env::var("VICTORY_UPSCALER").ok()?;
-    let kind = spec.trim().parse::<u32>().ok().filter(|k| matches!(k, 6 | 7));
-    if kind.is_none() {
-        eprintln!("VIctory: VICTORY_UPSCALER={spec}: expected 6 (the title's own) or 7 (FidelityFX)");
-    }
-    kind
+    let spec = std::env::var("VICTORY_UPSCALER").ok();
+    let wine = on_wine_runtime();
+    let output = resolve_output(std::env::var("VICTORY_OUTPUT").ok().as_deref(), wine).0;
+    let ffx = asked_ffx_scale();
+    resolve_upscaler(spec.as_deref(), output, ffx, wine)
 }
 
 /// A place to change: its offset in the image and the bytes there
@@ -341,6 +409,21 @@ mod tests {
         assert_eq!(parse_render_scale("1"), Some(1.0));
         assert_eq!(parse_render_scale("0.4"), None);
         assert_eq!(parse_render_scale("1.5"), None);
+    }
+
+    #[test]
+    fn wine_defaults_select_720p_with_titles_upscaler_and_respect_overrides() {
+        assert_eq!(resolve_output(None, false), (None, false));
+        assert_eq!(resolve_output(None, true), (Some((1280, 720)), true));
+        assert_eq!(resolve_output(Some("off"), true), (None, false));
+        assert_eq!(resolve_output(Some("1920x1080"), true), (Some((1920, 1080)), false));
+
+        assert_eq!(resolve_upscaler(None, Some((1280, 720)), None, true), Some(6));
+        assert_eq!(resolve_upscaler(None, Some((1920, 1080)), None, true), None);
+        assert_eq!(resolve_upscaler(Some("7"), Some((1920, 1080)), None, true), Some(7));
+        assert_eq!(resolve_upscaler(Some("auto"), Some((1280, 720)), None, true), None);
+        assert_eq!(resolve_upscaler(None, Some((1280, 720)), Some(0.67), true), None);
+        assert_eq!(resolve_upscaler(None, Some((1280, 720)), None, false), None);
     }
 
     /// The calls and loads in the bytes compared are the ones the

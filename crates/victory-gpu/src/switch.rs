@@ -10,6 +10,49 @@ fn value_is_on(value: Option<&OsStr>) -> bool {
     value.is_some_and(|v| v != "0")
 }
 
+/// Whether the host process is running under Wine (`ntdll.dll` exports `wine_get_version`).
+#[cfg(windows)]
+pub fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll, which is always loaded in the process.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+/// Whether we are running under Wine in a non-test build.
+#[cfg(windows)]
+pub(crate) fn on_wine_runtime() -> bool {
+    on_wine() && !cfg!(test)
+}
+
+/// Whether `name` is turned on (`=1`), or unset under Wine outside unit tests
+/// unless explicitly turned off (`=0`).
+#[cfg(windows)]
+pub(crate) fn on_wine_default(name: &str) -> bool {
+    std::env::var_os(name).map_or_else(on_wine_runtime, |v| v == "1")
+}
+
+/// Whether `name` is turned on (`!= "0"`), defaulting to enabled under Wine outside unit tests.
+#[cfg(windows)]
+pub(crate) fn toggled_wine_default(name: &str) -> bool {
+    std::env::var_os(name).map_or_else(on_wine_runtime, |v| v != "0")
+}
+
+/// An opt-in switch (`=1`): off when unset, on Windows and Wine alike.
+///
+/// The renderer ports and the texturing speed-ups were tested with these
+/// off; enabling them by default under Wine made the world draw black or
+/// with missing models.
+#[cfg(windows)]
+pub(crate) fn opted_in(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v == "1")
+}
+
 /// Whether the environment variable `name` switches something on.
 pub(crate) fn on(name: &str) -> bool {
     value_is_on(std::env::var_os(name).as_deref())

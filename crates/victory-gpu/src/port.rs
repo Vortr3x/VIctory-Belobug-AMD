@@ -68,14 +68,19 @@ const LOW: u64 = 1 << 32;
 /// while the heap stands.
 const MOST: u64 = 512 << 20;
 
-/// `VICTORY_PORT_CONSTANTS`: `1` turns renderer port #1 on (title buffers
-/// and windows of title memory in the title's 32-bit graphics memory, view
-/// memory that is one stretch of a section, used in place); unset or
-/// anything else: off, everything as before.
+/// `VICTORY_PORT_CONSTANTS`: off by default (off under Wine too: in place the
+/// card reads the title's 32-bit graphics memory through a view of ours, and
+/// on Wine that view does not see the title's writes, so the world draws
+/// black); `1` turns it on (title buffers and windows of title memory in the
+/// title's 32-bit graphics memory, view memory that is one stretch of a
+/// section, used in place), `0` keeps it off.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Read once, here: the switch of renderer port #1.
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| match std::env::var("VICTORY_PORT_CONSTANTS").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        _ => false,
+    })
 }
 
 /// A stretch of title memory opened as a heap through a view of ours.

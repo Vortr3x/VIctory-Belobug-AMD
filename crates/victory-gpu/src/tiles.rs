@@ -78,7 +78,7 @@ pub(crate) static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var_os("VICTORY_LEVELS_ON_DEMAND").is_some_and(|v| v == "1") {
+        if !crate::switch::on_wine_default("VICTORY_LEVELS_ON_DEMAND") {
             return false;
         }
         let Some(host) = host() else {
@@ -117,7 +117,14 @@ fn parse_floor(value: Option<&str>) -> u64 {
 /// tiles at most, and most of the calls for nothing.)
 pub(crate) fn floor() -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *BYTES.get_or_init(|| parse_floor(std::env::var("VICTORY_LEVELS_MIN_KB").ok().as_deref()))
+    *BYTES.get_or_init(|| {
+        let env = std::env::var("VICTORY_LEVELS_MIN_KB").ok();
+        if env.is_none() && crate::on_wine() && !cfg!(test) {
+            256 << 10
+        } else {
+            parse_floor(env.as_deref())
+        }
+    })
 }
 
 /// The bytes of the tiles given to textures now: the card's memory they

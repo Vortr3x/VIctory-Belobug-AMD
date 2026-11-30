@@ -55,7 +55,7 @@ pub(crate) fn on() -> bool {
 /// Whether it is asked for.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::switch::on("VICTORY_THIN"))
 }
 
 /// What a title list keeps: the recording being written and the words of it
@@ -277,15 +277,38 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            let cap = if crate::on_wine() || crate::residency::limited_host_ram() { 32 } else { 256 };
+            if super::has_host(inner.back as This) {
+                let mut backs = held(&BACKS);
+                if backs.len() < cap {
+                    backs.push(inner.back);
+                    return;
+                }
+            }
+            super::release_back(inner.back as This);
         }
     }
 }
 
+pub(super) fn trim_backs() {
+    const KEEP: usize = 8;
+    let gone: Vec<usize> = {
+        let mut backs = held(&BACKS);
+        if backs.len() <= KEEP {
+            return;
+        }
+        backs.split_off(KEEP)
+    };
+    for back in gone {
+        super::release_back(back as This);
+    }
+}
+
 fn give_back(streams: Vec<Vec<u64>>) {
+    let cap = if crate::on_wine() || crate::residency::limited_host_ram() { 128 } else { 1024 };
     let mut words = held(&WORDS);
     for mut s in streams {
-        if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
+        if words.len() < cap && s.capacity() <= 16 * CHUNK {
             s.clear();
             words.push(s);
         }
@@ -299,13 +322,22 @@ fn back_list(kind: u32) -> This {
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
+    let list: This = Box::into_raw(super::boxed_back(kind)).cast_const().cast();
     super::close(list);
     list
 }
 
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let default_threads = if crate::on_wine() {
+        std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(2, 4))
+    } else {
+        8
+    };
+    let threads = std::env::var("VICTORY_THIN_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default_threads)
+        .clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
