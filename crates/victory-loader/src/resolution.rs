@@ -426,7 +426,12 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     if let Some(kind) = asked_upscaler() {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
     }
-    if std::env::var_os("VICTORY_NO_WATCHDOG").is_some_and(|v| v == "1") {
+    let no_watchdog = match std::env::var("VICTORY_NO_WATCHDOG").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => on_wine_runtime(),
+    };
+    if no_watchdog {
         asked.push((&WATCHDOG, watchdog_off_code(), "off".into()));
     }
     for (site, code, value) in asked {

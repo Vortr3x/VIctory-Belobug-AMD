@@ -192,6 +192,115 @@ pub(super) struct Own {
 
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
+/// Target byte size per parallel copy task into upload memory.
+const COPY_TASK_BYTES: usize = 128 << 10;
+/// Minimum total long-run copy bytes to parallelize when there is no scatter work.
+const PARALLEL_COPY_MIN_BYTES: u64 = 256 << 10;
+/// Minimum copy length to bypass L3 cache with non-temporal AVX2 streaming stores.
+const STREAM_COPY_MIN_BYTES: usize = 4096;
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn stream_copy_avx2(src: *const u8, dst: *mut u8, len: usize) {
+    use std::arch::x86_64::*;
+    let mut off = 0usize;
+    let mis = (dst as usize) & 31;
+    if mis != 0 {
+        let head = (32 - mis).min(len);
+        // SAFETY: caller guarantees valid non-overlapping `src` and `dst` of `len` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, head) };
+        off = head;
+    }
+    while off + 128 <= len {
+        // SAFETY: `off + 128 <= len` and `dst.add(off)` is 32-byte aligned.
+        unsafe {
+            let v0 = _mm256_loadu_si256(src.add(off).cast());
+            let v1 = _mm256_loadu_si256(src.add(off + 32).cast());
+            let v2 = _mm256_loadu_si256(src.add(off + 64).cast());
+            let v3 = _mm256_loadu_si256(src.add(off + 96).cast());
+            _mm256_stream_si256(dst.add(off).cast(), v0);
+            _mm256_stream_si256(dst.add(off + 32).cast(), v1);
+            _mm256_stream_si256(dst.add(off + 64).cast(), v2);
+            _mm256_stream_si256(dst.add(off + 96).cast(), v3);
+        }
+        off += 128;
+    }
+    while off + 32 <= len {
+        // SAFETY: `off + 32 <= len` and `dst.add(off)` is 32-byte aligned.
+        unsafe {
+            let v = _mm256_loadu_si256(src.add(off).cast());
+            _mm256_stream_si256(dst.add(off).cast(), v);
+        }
+        off += 32;
+    }
+    if off < len {
+        // SAFETY: remaining tail within `len`.
+        unsafe { std::ptr::copy_nonoverlapping(src.add(off), dst.add(off), len - off) };
+    }
+}
+
+/// Copies `len` bytes from `src` to `dst`, bypassing cache via AVX2 streaming
+/// stores when `stream && len >= STREAM_COPY_MIN_BYTES`.
+unsafe fn copy_upload(src: *const u8, dst: *mut u8, len: usize, stream: bool) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if stream && len >= STREAM_COPY_MIN_BYTES {
+        static HAS_AVX2: OnceLock<bool> = OnceLock::new();
+        if *HAS_AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2")) {
+            // SAFETY: AVX2 detected, non-overlapping slices of `len` bytes.
+            unsafe { stream_copy_avx2(src, dst, len) };
+            return true;
+        }
+    }
+    // SAFETY: caller guarantees valid non-overlapping `src` and `dst` of `len` bytes.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+    false
+}
+
+fn stream_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: orders prior non-temporal stores before GPU submission reads them.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+}
+
+/// Slices large copy runs into [`COPY_TASK_BYTES`] pieces and packs smaller runs
+/// into contiguous task ranges `(piece_start, piece_end)` of ~[`COPY_TASK_BYTES`]
+/// so parallel workers fill upload memory concurrently.
+fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize)>, Vec<(usize, usize)>) {
+    let mut pieces = Vec::with_capacity(moves.len());
+    let mut tasks = Vec::new();
+    let mut task_start = 0usize;
+    let mut task_bytes = 0usize;
+    for &(mut from, mut to, mut len) in moves {
+        while len > COPY_TASK_BYTES {
+            if task_bytes > 0 {
+                tasks.push((task_start, pieces.len()));
+                task_start = pieces.len();
+                task_bytes = 0;
+            }
+            pieces.push((from, to, COPY_TASK_BYTES));
+            tasks.push((task_start, pieces.len()));
+            task_start = pieces.len();
+            from += COPY_TASK_BYTES;
+            to += COPY_TASK_BYTES;
+            len -= COPY_TASK_BYTES;
+        }
+        if len > 0 {
+            if task_bytes > 0 && task_bytes + len > COPY_TASK_BYTES {
+                tasks.push((task_start, pieces.len()));
+                task_start = pieces.len();
+                task_bytes = 0;
+            }
+            pieces.push((from, to, len));
+            task_bytes += len;
+        }
+    }
+    if task_start < pieces.len() {
+        tasks.push((task_start, pieces.len()));
+    }
+    (pieces, tasks)
+}
 
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
@@ -202,13 +311,18 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
+    let mut total_run_bytes = 0u64;
+    let mut total_pair_words = 0u64;
     for (_, ranges) in dirty {
         let mut runs = Vec::new();
         for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
+            let len = b - a;
+            runs.push((a, at, len));
+            total_run_bytes += len as u64;
+            at += (len as u64).next_multiple_of(16);
         }
         let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+        total_pair_words += words as u64;
         copies.push(Copy { runs, pairs: (at, words as u32) });
         at += (words as u64 * 8).next_multiple_of(16);
     }
@@ -216,11 +330,15 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         return None;
     }
     let memory = memory(host, at)?;
-    let mut moves: Vec<(usize, usize, usize)> = Vec::new();
+    let total_runs: usize = copies.iter().map(|c| c.runs.len()).sum();
+    let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_runs);
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        if copy.pairs.1 == 0 {
+            continue;
+        }
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
@@ -231,7 +349,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     }
-    let one = |i: usize| {
+    let run_scatter = |i: usize| {
         let (from, ranges, to) = work[i];
         let mut to = to as *mut [u32; 2];
         for &(a, b) in ranges.iter().filter(|r| short(r)) {
@@ -248,11 +366,53 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     };
-    crate::land::each_under(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
+    let stream = !on_card();
+    let parallelize_copies = !moves.is_empty() && (!work.is_empty() || total_run_bytes >= PARALLEL_COPY_MIN_BYTES);
+    if parallelize_copies {
+        let (copy_pieces, copy_tasks) = pack_copy_tasks(&moves);
+        let n_scatter = work.len();
+        let total_tasks = n_scatter + copy_tasks.len();
+        let one = |i: usize| {
+            if i < n_scatter {
+                run_scatter(i);
+            } else {
+                let (lo, hi) = copy_tasks[i - n_scatter];
+                let mut streamed = false;
+                for &(from, to, len) in &copy_pieces[lo..hi] {
+                    // SAFETY: disjoint non-overlapping destination slices in
+                    // `memory.data` and read-only CPU-side source mappings.
+                    streamed |= unsafe { copy_upload(from as *const u8, to as *mut u8, len, stream) };
+                }
+                if streamed {
+                    stream_fence();
+                }
+            }
+        };
+        if total_tasks > 1 {
+            crate::land::each_under(total_tasks, &one);
+        } else if total_tasks == 1 {
+            one(0);
+        }
+    } else {
+        if !work.is_empty() {
+            if work.len() > 1 {
+                crate::land::each_under(work.len(), &run_scatter);
+            } else {
+                run_scatter(0);
+            }
+        }
+        let mut streamed = false;
+        for &(from, to, len) in &moves {
+            // SAFETY: inside the CPU-side mapping and `memory.data`.
+            streamed |= unsafe { copy_upload(from as *const u8, to as *mut u8, len, stream) };
+        }
+        if streamed {
+            stream_fence();
+        }
+    }
+    STATS[0].fetch_add(total_run_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    STATS[2].fetch_add(total_pair_words, Ordering::Relaxed);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies, used: at })
 }

@@ -178,6 +178,10 @@ pub extern "system" fn XMemVirtualAlloc(
             }
             victory_gpu::title_memory_allocated(at as usize, size);
         }
+        // Write-combined: memory the title's CPU writes and does not read.
+        if asked & 0x400 != 0 {
+            victory_gpu::title_memory_write_combined(at as usize, size);
+        }
     }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
@@ -1180,10 +1184,7 @@ pub(crate) fn lift_thread() {
 /// `victory_gpu::port`; `1` turns it on): xmem's part, [`arrange`].
 fn port_on() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
-        match std::env::var("VICTORY_PORT_CONSTANTS").ok().as_deref().map(str::trim) {
-            Some("1") => true,
-            _ => false,
-        }
+        matches!(std::env::var("VICTORY_PORT_CONSTANTS").ok().as_deref().map(str::trim), Some("1"))
     });
     *ON
 }

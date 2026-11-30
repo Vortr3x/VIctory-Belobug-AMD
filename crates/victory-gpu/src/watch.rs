@@ -1676,9 +1676,10 @@ pub(crate) fn port_guard() -> bool {
     if PORT_GUARD_IN_TEST.get() {
         return true;
     }
-    // Read here: the switch of renderer port #6.
+    // Read here: the switch of renderer port #6 (on by default under Wine;
+    // `VICTORY_PORT_GUARD=0` disables).
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::opted_in("VICTORY_PORT_GUARD"))
+    *ON.get_or_init(|| crate::switch::on_wine_default("VICTORY_PORT_GUARD"))
 }
 
 /// With renderer port #6: whether a submission's look at which refreshes
@@ -2626,7 +2627,7 @@ fn hot_rest() -> std::time::Duration {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let ms = *MS.get_or_init(|| {
         let wine = crate::switch::on_wine_runtime();
-        let default = if wine { 5_000 } else { 0 };
+        let default = if wine { 500 } else { 0 };
         let cap = if wine { 10_000 } else { 1000 };
         std::env::var("VICTORY_GUARD_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default).min(cap)
     });
@@ -4064,6 +4065,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    crate::shadow::title_memory_write_combined_freed(at, len);
     clear_watch_regions(at, len);
     if len != 0 {
         let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));

@@ -75,7 +75,28 @@ fn stores_on() -> bool {
     if ON_IN_TEST.get() {
         return true;
     }
-    asked_for!("VICTORY_STORE_BESIDE")
+    #[cfg(test)]
+    {
+        return asked_for!("VICTORY_STORE_BESIDE");
+    }
+    #[cfg(not(test))]
+    {
+        static ASKED: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
+        let asked = ASKED.get_or_init(|| {
+            #[cfg(feature = "diagnostics")]
+            if let Some(bit) = crate::ab::bit("VICTORY_STORE_BESIDE") {
+                return Err(bit);
+            }
+            Ok(crate::switch::on_wine_default("VICTORY_STORE_BESIDE"))
+        });
+        match *asked {
+            Ok(on) => on,
+            #[cfg(feature = "diagnostics")]
+            Err(bit) => crate::ab::on(bit),
+            #[cfg(not(feature = "diagnostics"))]
+            Err(_) => false,
+        }
+    }
 }
 
 #[cfg(test)]
