@@ -94,7 +94,15 @@ fn parse(set: &str) -> Set {
 
 fn set() -> Set {
     static SET: OnceLock<Set> = OnceLock::new();
-    *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
+    *SET.get_or_init(|| {
+        // Under Wine the rays find nothing (the builder is off), so the
+        // title's night scenes and interiors are black without the stand-in.
+        // `0` or `off` still turns it off.
+        let asked = std::env::var("VICTORY_AMBIENT").unwrap_or_else(|_| {
+            if crate::switch::on_wine_runtime() { "0.8".to_owned() } else { String::new() }
+        });
+        parse(&asked)
+    })
 }
 
 /// Whether the stand-in is on: set, and the title's rays find nothing.

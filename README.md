@@ -191,7 +191,10 @@ Texture and pipeline streaming use the Windows values:
 - `VICTORY_CARD_ROOM_FOR_TARGETS_MB=3072` (Wine had 1536);
 - `VICTORY_PIPELINE_WAIT_MS=500` (Wine had 50);
 - `VICTORY_SCREEN_WAIT_MS=10000` (Wine had 250);
-- pipeline compiler worker stack: 64 MiB (was 16 MiB).
+- pipeline compiler worker stack: 64 MiB (was 16 MiB);
+- `VICTORY_AMBIENT=0.8` under Wine: the stand-in for the indirect light the
+  title's rays would find. Without it night scenes and interiors stay black;
+  `0` turns it off.
 
 Each of them can still be overridden with the matching `VICTORY_*` variable.
 
@@ -264,6 +267,18 @@ rate is limited by the above.
   `VICTORY_WARM_BAD=0`. Entries without a fingerprint apply to every run.
 - Raise `VICTORY_PIPELINE_WAIT_MS` (500 or more).
 - Run `victory warm --used`.
+
+**Everything is a black silhouette; night scenes are too dark**
+
+- The indirect-light stand-in is off. It is on by default under Wine
+  (`VICTORY_AMBIENT=0.8`); `0` turns it off, `1` uses all of the estimate.
+
+**Black diamond-shaped icons float in the world**
+
+- They are the game's interaction markers. While their texture has not been
+  uploaded yet they show the neutral (black) texture. Let the texture queue
+  drain (`textures picked by index`), and use `VICTORY_TEXTURE_STORE` on later
+  runs to keep the textures that were already seen.
 
 **The world stays dark for a long time after loading**
 
