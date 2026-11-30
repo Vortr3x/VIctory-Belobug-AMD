@@ -37,7 +37,9 @@
   драйвер Vulkan).
 - GPU с D3D12/Vulkan, Shader Model 6.6 и mesh shaders.
 - CPU с AVX2.
-- Wine 11 / Proton Experimental и vkd3d-proton 3.2 или новее.
+- Wine 11 / Proton Experimental и **vkd3d-proton master** (3.2.0 из Proton
+  Experimental падает на шести compute-пайплайнах игры; см.
+  [vkd3d-proton](#vkd3d-proton)).
 - RAM: комфортно 16 GiB и больше; VRAM: от 8 GiB.
 - Rust (версия закреплена в `rust-toolchain.toml`), `cargo-xwin` и MSVC-таргет.
 
@@ -129,6 +131,42 @@ vkd3d-proton (`vkd3d-proton.cache` в рабочей папке). Не удал�
 
 ---
 
+## vkd3d-proton
+
+Стоковый vkd3d-proton 3.2.0 (Proton Experimental 11) падает на шести
+compute-пайплайнах игры. Они строят GPU-куллинг и indirect-аргументы, поэтому без
+них мир почти пустой: видны колёса и пара пропсов, остальная геометрия вообще не
+сабмитится.
+
+Нужен более новый билд. Проверено на vkd3d-proton master, коммит `71cae09`
+(2026-11-25), application version 3.2.0, build `71cae091b06571e`.
+
+Сборка и установка (оригиналы сохрани как `*.orig`):
+
+```bash
+git clone --depth 1 --recurse-submodules --shallow-submodules \
+  https://github.com/HansKristian-Work/vkd3d-proton.git
+cd vkd3d-proton
+meson setup --cross-file build-win64.txt build
+ninja -C build
+x86_64-w64-mingw32-strip build/libs/d3d12/d3d12.dll \
+  build/libs/d3d12core/d3d12core.dll
+
+# копия Proton (для новых префиксов)
+cp build/libs/d3d12/d3d12.dll build/libs/d3d12core/d3d12core.dll \
+  "$PROTON/files/lib/wine/vkd3d-proton/x86_64-windows/"
+
+# существующий префикс (Wine грузит именно эти)
+cp build/libs/d3d12/d3d12.dll build/libs/d3d12core/d3d12core.dll \
+  "$WINEPREFIX/drive_c/windows/system32/"
+```
+
+Запуск с новым билдом пишет в лог `vkd3d-proton - build: 71cae09...` и не пишет
+`compiler crashed making a pipeline`. Более новые, чем 3.2.0, сборки тоже должны
+подойти — важен фикс для этих compute-шейдеров.
+
+---
+
 ## Что изменено для нормального рендера
 
 Эти эксперименты раньше включались под Wine по умолчанию и ломали картинку;
@@ -189,9 +227,9 @@ Proton они не входят. Без них мир работает на ед
   (см. выше). GPU часто ждёт с пустой очередью.
 - **Трассировка лучей** по умолчанию выключена. Без неё тени и интерьеры могут
   быть слишком тёмными или светлыми; `-RayTracing` включает RT ценой скорости.
-- **Несколько compute-пайплайнов роняют компилятор RADV/vkd3d-proton.** Слой
-  ловит падение и исключает их (`cache/pipelines/warm-bad.txt`). Из-за этого
-  часть стриминга или куллинга может не работать.
+- **Стоковый vkd3d-proton 3.2.0** падает на шести compute-пайплайнах; слой ловит
+  падение и исключает их, из-за чего мир остаётся почти пустым. Обнови
+  vkd3d-proton (см. [vkd3d-proton](#vkd3d-proton)); на master они собираются.
 - **Текстуры** первых минут подгружаются поздно; поверхности могут быть
   чёрными или пустыми.
 - **Пайплайны** не кэшируются через D3D12 pipeline library под Wine.
@@ -206,6 +244,12 @@ Proton они не входят. Без них мир работает на ед
 - Проверь, что `VICTORY_PORT_CONSTANTS` не `1` (по умолчанию `0`).
 - Попробуй `VICTORY_OUTPUT=1920x1080`.
 - Посмотри лог: строки `renderer port 1`, `no host pipeline`, `device removed`.
+
+**Видны только колёса и пара пропсов, мир почти пустой**
+
+- Не хватает compute-пайплайнов GPU-куллинга. Ищи в логе
+  `compiler crashed making a pipeline` и обнови vkd3d-proton (см.
+  [vkd3d-proton](#vkd3d-proton)).
 
 **Пропали модели или часть геометрии**
 

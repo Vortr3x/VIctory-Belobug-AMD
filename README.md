@@ -38,7 +38,9 @@ Further reading:
   proprietary Vulkan driver).
 - A GPU with D3D12/Vulkan, Shader Model 6.6 and mesh shaders.
 - A CPU with AVX2.
-- Wine 11 / Proton Experimental and vkd3d-proton 3.2 or newer.
+- Wine 11 / Proton Experimental and **vkd3d-proton master** (the 3.2.0 shipped
+  with Proton Experimental crashes on six of the title's compute pipelines; see
+  [vkd3d-proton](#vkd3d-proton)).
 - RAM: 16 GiB or more is comfortable; 8 GiB of VRAM or more.
 - Rust (the toolchain is pinned in `rust-toolchain.toml`), `cargo-xwin`, and the
   MSVC target.
@@ -133,6 +135,42 @@ working directory) holds the pipelines. Do not delete it without a reason.
 
 ---
 
+## vkd3d-proton
+
+Stock vkd3d-proton 3.2.0 (Proton Experimental 11) crashes on six of the title's
+compute pipelines. They drive GPU culling and indirect draws, so without them the
+world is mostly empty: wheels and a few props render, everything else is never
+submitted.
+
+Use a newer build. Tested with vkd3d-proton master, commit `71cae09`
+(2026-11-25), application version 3.2.0, build `71cae091b06571e`.
+
+Build and install (keep the originals as `*.orig` first):
+
+```bash
+git clone --depth 1 --recurse-submodules --shallow-submodules \
+  https://github.com/HansKristian-Work/vkd3d-proton.git
+cd vkd3d-proton
+meson setup --cross-file build-win64.txt build
+ninja -C build
+x86_64-w64-mingw32-strip build/libs/d3d12/d3d12.dll \
+  build/libs/d3d12core/d3d12core.dll
+
+# Proton's copy (used for new prefixes)
+cp build/libs/d3d12/d3d12.dll build/libs/d3d12core/d3d12core.dll \
+  "$PROTON/files/lib/wine/vkd3d-proton/x86_64-windows/"
+
+# the existing prefix (Wine loads these)
+cp build/libs/d3d12/d3d12.dll build/libs/d3d12core/d3d12core.dll \
+  "$WINEPREFIX/drive_c/windows/system32/"
+```
+
+A run with the new build logs `vkd3d-proton - build: 71cae09...` and no
+`compiler crashed making a pipeline`. Builds newer than 3.2.0 should work too;
+the point is to get the fix for those compute shaders.
+
+---
+
 ## Defaults changed for correct rendering
 
 These experiments used to be on by default under Wine and broke the picture;
@@ -195,9 +233,10 @@ rate is limited by the above.
   (see above). The GPU often waits with nothing queued.
 - **Ray tracing** is off by default. Without it, shadows and interiors can be
   too dark or too bright; `-RayTracing` enables RT at a large cost.
-- **A few compute pipelines crash the RADV/vkd3d-proton compiler.** The layer
-  catches the crash and leaves them out (`cache/pipelines/warm-bad.txt`). Some
-  streaming or culling work may be missing because of this.
+- **Stock vkd3d-proton 3.2.0** crashes on six compute pipelines; the layer
+  catches the crash and leaves them out, which leaves the world mostly empty.
+  Update vkd3d-proton (see [vkd3d-proton](#vkd3d-proton)); with master they
+  compile.
 - **Textures** keep streaming for the first minutes; surfaces can be black or
   empty until then.
 - **Pipelines** are not cached through the D3D12 pipeline library under Wine.
@@ -212,6 +251,12 @@ rate is limited by the above.
 - Make sure `VICTORY_PORT_CONSTANTS` is not `1` (it is `0` by default).
 - Try `VICTORY_OUTPUT=1920x1080`.
 - Look for `renderer port 1`, `no host pipeline`, `device removed` in the log.
+
+**Only wheels and a few props render; the world is mostly empty**
+
+- The title's GPU culling compute pipelines are missing. Look for
+  `compiler crashed making a pipeline` in the log and update vkd3d-proton
+  (see [vkd3d-proton](#vkd3d-proton)).
 
 **Models or geometry are missing**
 
