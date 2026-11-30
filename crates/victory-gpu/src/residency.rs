@@ -146,9 +146,9 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
 fn next_pressure_for(was: bool, physical: u64, commit: u64, total_phys: u64) -> bool {
     if crate::on_wine() && total_phys <= 20 * GIB {
         if was {
-            physical < 5 * GIB || commit < 6 * GIB
+            physical < (3584 * MIB) || commit < 4 * GIB
         } else {
-            physical <= 4 * GIB || commit <= 4 * GIB
+            physical <= (2560 * MIB) || commit <= 3 * GIB
         }
     } else {
         next_pressure(was, physical, commit)

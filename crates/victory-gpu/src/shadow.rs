@@ -229,7 +229,8 @@ fn card_limits() -> (u64, u64) {
             env_min,
             env_max,
         );
-        if crate::switch::on_wine_runtime() || vram_budget.is_some_and(|b| b <= 8 << 30) {
+        let tight_vram = vram_budget.map_or_else(crate::switch::on_wine_runtime, |b| b <= 9 << 30);
+        if tight_vram {
             if env_min.is_none() && crate::switch::on_wine_runtime() {
                 min_bytes = 1 << 20;
             }
@@ -337,7 +338,10 @@ pub(crate) fn card_room_kept() -> u64 {
     // no texture was made any more with 5 GB of the card free (session
     // play-1125-0127: 1,453 passes refused, the ground and people black).
     const SEEN: u64 = 1 << 30;
-    let seen = if crate::switch::on_wine_runtime() { 512 << 20 } else { SEEN };
+    let tight_vram = crate::host::host()
+        .and_then(|h| h.video_memory())
+        .map_or_else(crate::switch::on_wine_runtime, |[b, ..]| b <= 9 << 30);
+    let seen = if tight_vram { 512 << 20 } else { SEEN };
     card_limits().1.min(seen).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
@@ -433,8 +437,11 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     // shrinks by the copies' bytes, at most `card_limits`' second number.
     // (With `card_room_kept_on` the texture queue kept this copy's room
     // free, and the copy may go up to the queue's own line.)
+    static SPILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let spill = *SPILL.get_or_init(|| std::env::var_os("VICTORY_CARD_SPILL").is_some_and(|v| v == "1"));
     let hundredths = if card_room_kept_on() { 97 } else { 80 };
-    if let Some([budget, used, ..]) = host.video_memory()
+    if !spill
+        && let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 100 * hundredths
     {
         // Said, with the numbers it was decided by: run 193 made 31 copies
@@ -2998,42 +3005,23 @@ pub(crate) fn window_use() -> [u64; 8] {
 }
 
 /// Optional byte cap for loose title-window copies, in MiB. Unset or `0`
-/// keeps today's sweep. A positive value caps the copies only in the Watch
-/// and High RAM bands; Calm is unchanged.
+/// keeps today's sweep (on Wine, defaults to 512 MiB in Watch/High RAM bands
+/// only). A positive value caps the copies only in the Watch and High RAM
+/// bands; Calm is unchanged.
 fn window_budget() -> Option<u64> {
     static MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *MB.get_or_init(|| {
         std::env::var("VICTORY_WINDOW_BUDGET_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .or_else(|| crate::switch::on_wine_runtime().then_some(64))
+            .or_else(|| crate::switch::on_wine_runtime().then_some(512))
             .filter(|&v| v > 0)
             .map(|v| v.saturating_mul(1 << 20))
     })
 }
 
-/// Whether live loose window copies currently exceed [`window_budget`].
-/// Unique bytes of loose window copies currently alive.
-pub(crate) fn window_bytes() -> u64 {
-    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-    let mut seen = std::collections::HashSet::with_capacity(loose.len());
-    loose
-        .values()
-        .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
-        .map(|s| s.len)
-        .sum()
-}
-
-pub(crate) fn window_over_budget() -> bool {
-    let Some(budget) = window_budget() else {
-        return false;
-    };
-    window_bytes() > budget
-}
-
 /// Trims unreferenced loose windows using `idle_ms`/`idle_frames` down to `keep`.
-/// When `require_over` is set, returns immediately unless total live bytes exceed `keep`.
-fn trim_loose(keep: u64, idle_ms: u64, idle_frames: u64, require_over: bool) {
+fn trim_loose(keep: u64, idle_ms: u64, idle_frames: u64) {
     let gone: Vec<Arc<Shadow>> = {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
@@ -3047,10 +3035,13 @@ fn trim_loose(keep: u64, idle_ms: u64, idle_frames: u64, require_over: bool) {
             }
         }
         let over_budget = keep != u64::MAX && total_bytes > keep;
-        if require_over && !over_budget {
-            return;
-        }
-        let (min_ms, min_frames) = if over_budget { (0, 1) } else { (idle_ms, idle_frames) };
+        // Never evict a window used within the last 2 s / 4 frames: a title
+        // thread or in-flight indirect command may still hold its GPU VA.
+        let (min_ms, min_frames) = if over_budget {
+            (idle_ms.min(2_000), idle_frames.max(4))
+        } else {
+            (idle_ms, idle_frames)
+        };
         let mut eligible_seen = std::collections::HashSet::new();
         let mut eligible_bytes = 0u64;
         let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
@@ -3088,14 +3079,6 @@ fn trim_loose(keep: u64, idle_ms: u64, idle_frames: u64, require_over: bool) {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
         crate::host::retire(shadow);
-    }
-}
-
-/// Fast trim called between full sweeps when loose windows exceed `window_budget`
-/// so a streaming burst cannot balloon into multi-GB swap before the next sweep.
-pub(crate) fn trim_excess_windows() {
-    if let Some(keep) = window_budget() {
-        trim_loose(keep, 0, 1, true);
     }
 }
 
@@ -3147,16 +3130,10 @@ pub(crate) fn let_go_idle() {
     CARD_REFUSED[0].store(0, Ordering::Relaxed);
     CARD_REFUSED[1].store(0, Ordering::Relaxed);
     let wine = crate::switch::on_wine_runtime();
-    let (idle_ms, keep, buf_idle_ms) = {
+    let (idle_ms, keep) = {
         let budget = window_budget();
         let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        let mut buf_idle_ms = 10_000u64;
-        let mut keep = if wine {
-            idle_ms = idle_ms.min(1_500);
-            budget.unwrap_or(u64::MAX)
-        } else {
-            u64::MAX
-        };
+        let mut keep = u64::MAX;
         if let Some(bytes) = budget
             && let Some((working, private, free, commit, total, limit)) = crate::host::ram_sample()
         {
@@ -3165,47 +3142,18 @@ pub(crate) fn let_go_idle() {
             match *band {
                 crate::host::RamBand::Calm => {}
                 crate::host::RamBand::Watch => {
-                    idle_ms = idle_ms.min(if wine { 600 } else { 10_000 });
-                    buf_idle_ms = 4_000;
+                    idle_ms = idle_ms.min(if wine { 5_000 } else { 10_000 });
                     keep = bytes;
                 }
                 crate::host::RamBand::High => {
-                    idle_ms = idle_ms.min(if wine { 300 } else { 2_000 });
-                    buf_idle_ms = 2_000;
+                    idle_ms = idle_ms.min(2_000);
                     keep = bytes / 2;
                 }
             }
         }
-        (idle_ms, keep, buf_idle_ms)
+        (idle_ms, keep)
     };
-    trim_loose(keep, idle_ms, IDLE_FRAMES, false);
-    if wine {
-        let can_evict_buf = |s: &Arc<Shadow>| {
-            Arc::strong_count(s) == 1
-                && s.card.is_none()
-                && s.place.is_none()
-                && !s.changes_only.load(Ordering::Relaxed)
-                && !s.written.load(Ordering::Relaxed)
-                && crate::host::long_ago(s.used.load(Ordering::Relaxed), buf_idle_ms, 8)
-                && crate::host::references(&s.buffer) == 1
-        };
-        let any_idle = buffers_read()
-            .values()
-            .any(|e| e.shadow.as_ref().is_some_and(can_evict_buf));
-        if any_idle {
-            let idle_bufs: Vec<Arc<Shadow>> = {
-                let mut map = buffers();
-                map.values_mut()
-                    .filter_map(|e| e.shadow.as_ref().is_some_and(can_evict_buf).then(|| e.shadow.take()).flatten())
-                    .collect()
-            };
-            for shadow in idle_bufs {
-                LET_GO[0].fetch_add(1, Ordering::Relaxed);
-                LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-                crate::host::retire(shadow);
-            }
-        }
-    }
+    trim_loose(keep, idle_ms, IDLE_FRAMES);
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -5571,7 +5519,7 @@ fn window() -> u64 {
         let kb = std::env::var("VICTORY_WINDOW_KB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .or_else(|| crate::switch::on_wine_runtime().then_some(256));
+            .or_else(|| crate::switch::on_wine_runtime().then_some(1024));
         grid(kb)
     })
 }
@@ -5716,7 +5664,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        let default = if crate::on_wine() || host.video_memory().is_some_and(|[b, ..]| b <= 8 << 30) {
+        let default = if host.video_memory().map_or_else(crate::on_wine, |[b, ..]| b <= 9 << 30) {
             768
         } else {
             4096

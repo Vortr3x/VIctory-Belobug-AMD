@@ -100,18 +100,48 @@ pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
     MODES.contains(&size).then_some(size)
 }
 
+/// Resolves the render scale from `VICTORY_RENDER_SCALE`. When unset on Wine
+/// with auto-selected `1280x720` and the title's own upscaler (`6`), defaults
+/// to `1.0` (native 720p instead of 853x480) unless `VICTORY_FFX_SCALE` is set.
+fn resolve_render_scale(
+    spec: Option<&str>,
+    auto_720p: bool,
+    upscaler: Option<u32>,
+    ffx_scale: Option<f32>,
+    on_wine: bool,
+) -> Option<f32> {
+    match spec {
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("auto")
+                || trimmed.eq_ignore_ascii_case("default")
+            {
+                return None;
+            }
+            let scale = parse_render_scale(trimmed);
+            if scale.is_none() {
+                eprintln!("VIctory: VICTORY_RENDER_SCALE={s}: expected 0.5 to 1.0");
+            }
+            scale
+        }
+        None if on_wine && auto_720p && upscaler == Some(6) && ffx_scale.is_none() => Some(1.0),
+        None => None,
+    }
+}
+
 /// `VICTORY_RENDER_SCALE=<s>`, 0.5 to 1.0 (0.5: half the output's width and
 /// height): the title's own upscaler's scale (Series X; 2/3 without it).
 /// Tested at 1.0 (run res-4); below 2/3 the title's largest render size
-/// (+0x94, max(2/3, scale)) stays at 2/3. `None` if unset or out of range
-/// (said why).
+/// (+0x94, max(2/3, scale)) stays at 2/3. Defaults to `1.0` on Wine when
+/// `1280x720` is auto-selected (`off`/`auto` keeps 2/3).
 pub fn asked_render_scale() -> Option<f32> {
-    let spec = std::env::var("VICTORY_RENDER_SCALE").ok()?;
-    let scale = parse_render_scale(&spec);
-    if scale.is_none() {
-        eprintln!("VIctory: VICTORY_RENDER_SCALE={spec}: expected 0.5 to 1.0");
-    }
-    scale
+    let spec = std::env::var("VICTORY_RENDER_SCALE").ok();
+    let wine = on_wine_runtime();
+    let (output, auto_720p) = resolve_output(std::env::var("VICTORY_OUTPUT").ok().as_deref(), wine);
+    let ffx = asked_ffx_scale();
+    let upscaler = resolve_upscaler(std::env::var("VICTORY_UPSCALER").ok().as_deref(), output, ffx, wine);
+    resolve_render_scale(spec.as_deref(), auto_720p, upscaler, ffx, wine)
 }
 
 pub fn parse_render_scale(spec: &str) -> Option<f32> {
@@ -312,6 +342,21 @@ pub fn picker_code(kind: u32) -> Vec<u8> {
     c
 }
 
+/// RAGE hang-detector thread (+0x2215aa0, `s_bExitWatchdog` test at +0x2215ab8):
+/// `mov al, [+0x4fa0882] ; test al, 1 ; jne +0x308` (to clean epilogue +0x2215dce).
+pub const WATCHDOG: Site = Site {
+    at: 0x2215ab8,
+    what: "hang-detector watchdog thread exit",
+    bytes: &[0x8a, 0x05, 0x82, 0x08, 0xfa, 0x04, 0xa8, 0x01, 0x0f, 0x85, 0x08, 0x03, 0x00, 0x00],
+};
+
+/// Unconditional jump to the watchdog's own clean epilogue (+0x2215dce).
+pub fn watchdog_off_code() -> Vec<u8> {
+    let mut c = WATCHDOG.bytes[..8].to_vec();
+    c.extend([0xe9, 0x09, 0x03, 0x00, 0x00, 0x90]);
+    c
+}
+
 /// Compares `site`'s bytes in the image of `size` bytes at `base`.
 ///
 /// # Safety
@@ -381,6 +426,9 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     if let Some(kind) = asked_upscaler() {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
     }
+    if std::env::var_os("VICTORY_NO_WATCHDOG").is_some_and(|v| v == "1") {
+        asked.push((&WATCHDOG, watchdog_off_code(), "off".into()));
+    }
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
         let done = unsafe { write(base, size, site, &code) };
@@ -424,6 +472,13 @@ mod tests {
         assert_eq!(resolve_upscaler(Some("auto"), Some((1280, 720)), None, true), None);
         assert_eq!(resolve_upscaler(None, Some((1280, 720)), Some(0.67), true), None);
         assert_eq!(resolve_upscaler(None, Some((1280, 720)), None, false), None);
+
+        assert_eq!(resolve_render_scale(None, true, Some(6), None, true), Some(1.0));
+        assert_eq!(resolve_render_scale(None, false, Some(6), None, true), None);
+        assert_eq!(resolve_render_scale(Some("auto"), true, Some(6), None, true), None);
+        assert_eq!(resolve_render_scale(Some("0.67"), true, Some(6), None, true), Some(0.67));
+        assert_eq!(resolve_render_scale(None, true, Some(6), Some(0.67), true), None);
+        assert_eq!(resolve_render_scale(None, true, Some(6), None, false), None);
     }
 
     /// The calls and loads in the bytes compared are the ones the

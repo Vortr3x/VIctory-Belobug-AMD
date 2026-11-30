@@ -45,7 +45,7 @@ fn tight_ram() -> bool {
 }
 
 fn tight_vram(memory: Option<[u64; 4]>) -> bool {
-    crate::on_wine() || memory.is_some_and(|[budget, ..]| budget <= 8 << 30)
+    memory.map_or_else(crate::on_wine, |[budget, ..]| budget <= 9 << 30)
 }
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):

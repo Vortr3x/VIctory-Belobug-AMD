@@ -232,9 +232,6 @@ pub(crate) struct HostHeap {
     /// another's view made stale stays, which says only "may"): a write of
     /// any other view needs nothing of `placed` ([`spans_quick`]).
     spanned: Slots,
-    /// Coarse millisecond timestamp (`host::coarse_ms().max(1)`) when a
-    /// title slot last pinned a resource via `keep` or was read in a table.
-    kept_at: Vec<std::sync::atomic::AtomicU32>,
 }
 
 /// Whether a slot's write of no placed texture view leaves `placed` alone
@@ -527,20 +524,6 @@ static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 /// something else: the next texture pass does.
 pub(crate) fn flip_now() {
     let _ = super::with_view_heap(HostHeap::texture_slots_flip);
-}
-
-/// Unpins idle title descriptor slots across all shader-visible view heaps so
-/// unused buffer windows and read-only streaming textures can be swept.
-pub(crate) fn trim_heaps(buffer_idle_ms: u64, texture_idle_ms: Option<u64>) {
-    let (mut bufs, mut texs) = (0usize, 0usize);
-    super::with_each_view_heap(|heap| {
-        let (b, t) = heap.trim_idle(buffer_idle_ms, texture_idle_ms);
-        bufs += b;
-        texs += t;
-    });
-    if bufs > 0 || texs > 0 {
-        crate::host::trail(|| format!("trim_heaps: unpinned {bufs} buffer slots, {texs} texture slots"));
-    }
 }
 
 /// Since the start: slots made from their new view after its upload had run,
@@ -1789,9 +1772,6 @@ impl HostHeap {
                 spans
             },
             spanned: Slots::new((count + extra) as usize),
-            kept_at: (0..if sampler { 0 } else { count })
-                .map(|_| std::sync::atomic::AtomicU32::new(0))
-                .collect(),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -2601,9 +2581,6 @@ impl HostHeap {
             }
             return;
         }
-        if let Some(at) = self.kept_at.get(index as usize) {
-            at.store((crate::host::coarse_ms() as u32).max(1), Relaxed);
-        }
         // Once per slot and frame: tables are read by every draw.
         if old != now | TABLED_READ {
             stamp.store(now | TABLED_READ, Relaxed);
@@ -2614,78 +2591,6 @@ impl HostHeap {
                 }
             }
         }
-    }
-
-    /// Unpins and nulls idle title descriptor slots so unused buffer windows
-    /// and read-only streaming textures can be freed under memory pressure.
-    /// Must be called only when no host GPU work is in flight (`host::sweep`).
-    pub(crate) fn trim_idle(&self, buffer_idle_ms: u64, texture_idle_ms: Option<u64>) -> (usize, usize) {
-        use std::sync::atomic::Ordering::Relaxed;
-        if self.sampler || self.kept_at.is_empty() {
-            return (0, 0);
-        }
-        let now = crate::host::coarse_ms() as u32;
-        let frame_now = (crate::frame::current() as u32).wrapping_add(1) & !TABLED_READ;
-        let min_age = buffer_idle_ms.min(texture_idle_ms.unwrap_or(u64::MAX));
-        let (mut buffers, mut textures) = (0usize, 0usize);
-        for (i, slot_ts) in self.kept_at.iter().enumerate() {
-            let ts = slot_ts.load(Relaxed);
-            if ts == 0 || u64::from(now.saturating_sub(ts)) < min_age {
-                continue;
-            }
-            let index = i as u32;
-            let _made = self.made.lock(index);
-            let ts = slot_ts.load(Relaxed);
-            if ts == 0 || u64::from(now.saturating_sub(ts)) < min_age {
-                continue;
-            }
-            let tabled = self.tabled_stamp(index) & !TABLED_READ;
-            let keep_frames = if crate::switch::on_wine_runtime() { 24 } else { 120 };
-            if tabled != 0 && (frame_now.wrapping_sub(tabled) & !TABLED_READ) <= keep_frames {
-                continue;
-            }
-            let Some(resource) = self.kept_in(index) else {
-                slot_ts.store(0, Relaxed);
-                continue;
-            };
-            // SAFETY: live D3D12 resource kept in this slot.
-            let desc = unsafe { resource.GetDesc() };
-            let age = u64::from(now.saturating_sub(ts));
-            if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-                let uav = (desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0;
-                let need = if uav { buffer_idle_ms.saturating_mul(2) } else { buffer_idle_ms };
-                if age < need {
-                    continue;
-                }
-                drop(resource);
-                self.unmake(index);
-                self.buffers.remove(index);
-                buffers += 1;
-            } else {
-                let Some(tex_ms) = texture_idle_ms else {
-                    continue;
-                };
-                if age < tex_ms {
-                    continue;
-                }
-                let keep_flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
-                    | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
-                    | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
-                if (desc.Flags.0 & keep_flags) != 0 {
-                    continue;
-                }
-                drop(resource);
-                self.unmake(index);
-                {
-                    let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-                    placed.forget(index);
-                }
-                self.spanned.remove(index);
-                self.textures.lock().unwrap_or_else(|e| e.into_inner()).remove(index);
-                textures += 1;
-            }
-        }
-        (buffers, textures)
     }
 
     /// Whether title slot `index` was a table's within the last
@@ -3007,10 +2912,6 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        if let Some(at) = self.kept_at.get(index as usize) {
-            let stamp = if resource.is_some() { (crate::host::coarse_ms() as u32).max(1) } else { 0 };
-            at.store(stamp, std::sync::atomic::Ordering::Relaxed);
-        }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };

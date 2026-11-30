@@ -1276,29 +1276,120 @@ pub(crate) fn read_from(layout: &victory_formats::texture::Layout, first: u32) -
     if layout.bytes_from(first) < layout.size { first } else { 0 }
 }
 
-/// The share of the card's local VRAM budget in use, in percent (cached for
-/// a tenth of a second via [`crate::host::now_ms`]).
+/// Effective VRAM state `(budget, effective_pct)` cached for a tenth of a second
+/// via [`crate::host::now_ms`]. Uses the same effective usage as [`room`]
+/// (`used - pool::texture_room + card_room_kept + targets_room_kept`) so
+/// [`over_cap`] scales down before [`room`] starts refusing new textures.
 #[cfg(windows)]
-fn video_memory_percent() -> u64 {
+fn video_memory_state() -> Option<(u64, u64)> {
     use std::sync::atomic::Ordering::Relaxed;
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_TENTH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_PCT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tenth = crate::host::now_ms() / 100 + 1;
-    let last = LAST.load(Relaxed);
-    if last >> 8 == tenth {
-        return last & 0xff;
+    if LAST_TENTH.load(Relaxed) == tenth {
+        let budget = LAST_BUDGET.load(Relaxed);
+        return (budget > 0).then(|| (budget, LAST_PCT.load(Relaxed)));
     }
-    let pct = crate::host::host()
+    let state = crate::host::host()
         .and_then(|h| h.video_memory())
-        .and_then(|[budget, used, ..]| (budget > 0).then(|| ((u128::from(used) * 100) / u128::from(budget)).min(255) as u64))
-        .unwrap_or(0);
-    LAST.store((tenth << 8) | pct, Relaxed);
-    pct
+        .and_then(|[budget, used, ..]| {
+            if budget == 0 {
+                return None;
+            }
+            let effective = used.saturating_sub(crate::pool::texture_room())
+                + crate::shadow::card_room_kept()
+                + targets_room_kept();
+            let pct = ((u128::from(effective) * 100) / u128::from(budget)).min(255) as u64;
+            Some((budget, pct))
+        });
+    let (budget, pct) = state.unwrap_or((0, 0));
+    LAST_BUDGET.store(budget, Relaxed);
+    LAST_PCT.store(pct, Relaxed);
+    LAST_TENTH.store(tenth, Relaxed);
+    state
 }
 
-/// How many of a streamed placed 2D texture's largest mips to skip so no side
-/// passes `VICTORY_TEXTURE_MAX` (0: uncapped; unset: 1024, then 512 from 92 %
-/// of the VRAM budget and 256 from 97 %, after `VIctory-vitesse` 7ada43b6).
-/// Keeps 16 GB cards from filling VRAM and stalling thousands of textures.
+/// Pure policy for [`over_cap`]: how many largest mips of a streamed placed 2D
+/// texture to skip.
+/// - Leaves UI, HUD, splash/loading screens, fonts, non-power-of-two textures,
+///   short mip chains (`< 5` mips), and uncompressed / render-target-aliased
+///   formats (`R9G9B9E5`, `RGBA8`, LUTs) at 100% native resolution (`0`).
+/// - Downscales only 4x4 block-compressed (`BC1`..`BC7`) power-of-two 3D world
+///   textures (`>= 5` mips), adapting to VRAM budget tier, format role
+///   (`BC4`/`BC5` normals/masks vs color/albedo), original size, and live
+///   effective VRAM pressure so all world textures fit without starving slots.
+/// - `explicit_cap == Some(0)` disables capping; `Some(n)` overrides the cap.
+#[cfg(any(windows, test))]
+fn over_cap_skip(desc: &ResourceDesc, vram_budget: Option<u64>, effective_pct: u64, explicit_cap: Option<u64>) -> u32 {
+    if explicit_cap == Some(0) {
+        return 0;
+    }
+    let h = u64::from(desc.height);
+    let is_bc = matches!(desc.format, 70..=84 | 94..=99);
+    if !is_bc || desc.mip_levels < 5 || !desc.width.is_power_of_two() || !h.is_power_of_two() {
+        return 0;
+    }
+    let is_normal_or_mask = matches!(desc.format, 79..=84); // BC4 / BC5
+    let judged = match vram_budget {
+        Some(budget) if budget <= 5 << 30 => {
+            // 4 GiB tier (e.g. GTX 1650): match Victory-Belobug-Micro.
+            if is_normal_or_mask {
+                if effective_pct < 70 { 128 } else { 64 }
+            } else if desc.width <= 512 && h <= 512 {
+                if effective_pct < 85 { 512 } else { 256 }
+            } else if effective_pct < 70 {
+                256
+            } else {
+                128
+            }
+        }
+        Some(budget) if budget <= 9 << 30 => {
+            // 6–8 GiB tier (e.g. RX 6600 ~6.6 GiB D3D12 budget): keep color
+            // sharp at 512 while trimming BC4/BC5 normals/masks to 256/128
+            // and scaling 1K–4K down before `room()` hits its 90% cutoff.
+            if is_normal_or_mask {
+                if effective_pct < 78 { 256 } else { 128 }
+            } else if desc.width <= 512 && h <= 512 {
+                if effective_pct < 85 { 512 } else { 256 }
+            } else if effective_pct < 78 {
+                512
+            } else {
+                256
+            }
+        }
+        _ => {
+            // 12+ GiB tier: preserve upstream 1024 -> 512 -> 256 quality while
+            // reacting before `room()` stops accepting new textures.
+            if is_normal_or_mask {
+                match effective_pct {
+                    0..82 => 1024,
+                    82..90 => 512,
+                    _ => 256,
+                }
+            } else {
+                match effective_pct {
+                    0..85 => 1024,
+                    85..92 => 512,
+                    _ => 256,
+                }
+            }
+        }
+    };
+    let max = explicit_cap.unwrap_or(judged);
+    let mut skip = 0u32;
+    while (desc.width >> skip) > max || (h >> skip) > max {
+        if skip + 1 >= u32::from(desc.mip_levels) {
+            break;
+        }
+        skip += 1;
+    }
+    skip
+}
+
+/// Adaptive per-texture quality cap for streamed placed 2D textures.
+/// `VICTORY_TEXTURE_MAX=0` disables capping; a positive number sets the max
+/// side explicitly for eligible streamed BC world textures.
 #[cfg(windows)]
 fn over_cap(desc: &ResourceDesc) -> u32 {
     static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -1310,19 +1401,11 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
     if set == Some(0) {
         return 0;
     }
-    let max = set.unwrap_or_else(|| match video_memory_percent() {
-        0..92 => 1024,
-        92..97 => 512,
-        _ => 256,
-    });
-    let mut skip = 0u32;
-    while (desc.width >> skip) > max || (u64::from(desc.height) >> skip) > max {
-        if skip + 1 >= u32::from(desc.mip_levels) {
-            break;
-        }
-        skip += 1;
-    }
-    skip
+    let (budget, pct) = match video_memory_state() {
+        Some((budget, pct)) => (Some(budget), pct),
+        None => (None, 0),
+    };
+    over_cap_skip(desc, budget, pct, set)
 }
 
 /// The level a host copy begins at for views that start at `first`: one the
@@ -1786,7 +1869,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         return filled < limit;
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
-    let floor = if crate::on_wine() { floor.min(1 << 30) } else { floor };
+    let tight_vram = memory.map_or_else(crate::on_wine, |[budget, ..]| budget <= 9 << 30);
+    let floor = if tight_vram { floor.min(1 << 30) } else { floor };
     if filled < floor {
         return true;
     }
@@ -1829,7 +1913,14 @@ pub(crate) fn targets_room_kept() -> u64 {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map_or_else(
-                || 3072 << 20,
+                || if crate::switch::on_wine_runtime() {
+                    let tight = crate::host::host()
+                        .and_then(|h| h.video_memory())
+                        .is_none_or(|[budget, ..]| budget <= 9 << 30);
+                    if tight { 1280 << 20 } else { 2560 << 20 }
+                } else {
+                    3072 << 20
+                },
                 |mb| mb.min(8192) << 20,
             )
     });
@@ -2137,7 +2228,7 @@ pub(crate) fn let_go_idle() {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
-    let (idle_ms, most) = match memory {
+    let (mut idle_ms, mut most) = match memory {
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
@@ -2146,6 +2237,22 @@ pub(crate) fn let_go_idle() {
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    static BUDGET_BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if let Some(limit) = *BUDGET_BYTES.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_BUDGET_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb > 0)
+            .map(|mb| mb << 20)
+    }) {
+        let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+        if filled > limit * 85 / 100 {
+            let cap_idle = if filled > limit * 95 / 100 { 2_500 } else { 5_000 };
+            idle_ms = idle_ms.min(cap_idle);
+            let need = filled.saturating_sub(limit * 72 / 100);
+            most = if most == u64::MAX { need } else { most.max(need) };
+        }
+    }
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -4652,6 +4759,57 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+    }
+
+    #[test]
+    fn over_cap_protects_ui_and_adapts_by_vram_tier() {
+        const GIB: u64 = 1 << 30;
+        let tex = |w: u64, h: u32, mips: u16, format: u32| ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: w,
+            height: h,
+            depth_or_array_size: 1,
+            mip_levels: mips,
+            format,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let bc7_2k = tex(2048, 2048, 12, 98);
+        let bc5_1k = tex(1024, 1024, 11, 83);
+        let bc7_512 = tex(512, 512, 10, 98);
+        let ui_rgba = tex(2048, 2048, 12, 28);
+        let npot_bc7 = tex(1920, 1080, 11, 98);
+        let short_bc7 = tex(2048, 2048, 4, 98);
+
+        // UI / non-BC / NPOT / short mip chains stay native across all tiers.
+        for budget in [Some(4 * GIB), Some(7 * GIB), Some(16 * GIB)] {
+            assert_eq!(over_cap_skip(&ui_rgba, budget, 95, None), 0);
+            assert_eq!(over_cap_skip(&npot_bc7, budget, 95, None), 0);
+            assert_eq!(over_cap_skip(&short_bc7, budget, 95, None), 0);
+        }
+
+        // 8 GiB tier (~6.6 GiB budget): 512 color, 256 BC5 normal under 78%; 256 / 128 at >= 78%.
+        assert_eq!(over_cap_skip(&bc7_2k, Some(7 * GIB), 60, None), 2); // 2048 -> 512
+        assert_eq!(over_cap_skip(&bc7_2k, Some(7 * GIB), 80, None), 3); // 2048 -> 256
+        assert_eq!(over_cap_skip(&bc5_1k, Some(7 * GIB), 60, None), 2); // 1024 -> 256
+        assert_eq!(over_cap_skip(&bc5_1k, Some(7 * GIB), 80, None), 3); // 1024 -> 128
+        assert_eq!(over_cap_skip(&bc7_512, Some(7 * GIB), 80, None), 0); // <=512 stays 512 under 85%
+        assert_eq!(over_cap_skip(&bc7_512, Some(7 * GIB), 88, None), 1); // 512 -> 256 at >= 85%
+
+        // 4 GiB tier: 256/128 color, 128/64 BC5.
+        assert_eq!(over_cap_skip(&bc7_2k, Some(4 * GIB), 50, None), 3); // 2048 -> 256
+        assert_eq!(over_cap_skip(&bc5_1k, Some(4 * GIB), 75, None), 4); // 1024 -> 64
+
+        // 16 GiB tier: 1024 -> 512 -> 256.
+        assert_eq!(over_cap_skip(&bc7_2k, Some(16 * GIB), 70, None), 1); // 2048 -> 1024
+        assert_eq!(over_cap_skip(&bc7_2k, Some(16 * GIB), 88, None), 2); // 2048 -> 512
+
+        // Explicit overrides: 0 disables, positive overrides directly.
+        assert_eq!(over_cap_skip(&bc7_2k, Some(7 * GIB), 95, Some(0)), 0);
+        assert_eq!(over_cap_skip(&bc7_2k, Some(7 * GIB), 95, Some(1024)), 1);
     }
 
     /// A placed texture viewed from a later level has a host copy of that

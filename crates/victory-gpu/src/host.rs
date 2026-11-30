@@ -253,7 +253,7 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
 /// 80 %, of which 13,000 were made and uploaded again.)
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
-    vram_keep_for(budget, used, budget <= 8 << 30 || crate::switch::on_wine_runtime())
+    vram_keep_for(budget, used, budget <= 9 << 30)
 }
 
 fn vram_keep_for(budget: u64, used: u64, tight: bool) -> (u64, u64) {
@@ -264,13 +264,13 @@ fn vram_keep_for(budget: u64, used: u64, tight: bool) -> (u64, u64) {
         return (IDLE_MS, u64::MAX);
     }
     let share = |percent: u64| budget / 100 * percent;
-    let (keep_pct, mid_pct, mid_target, hi_target) = if tight { (50, 60, 44, 52) } else { (85, 93, 80, 84) };
+    let (keep_pct, mid_pct, mid_target, hi_target) = if tight { (76, 86, 70, 78) } else { (85, 93, 80, 84) };
     if used < share(keep_pct) {
         (KEPT_MS, u64::MAX)
     } else if used < share(mid_pct) {
         (IDLE_MS, used - share(mid_target))
     } else {
-        (if tight { 1_500 } else { SHORT_MS }, used - share(hi_target))
+        (if tight { 2_000 } else { SHORT_MS }, used - share(hi_target))
     }
 }
 
@@ -648,9 +648,6 @@ fn sweep() {
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
     {
-        if crate::switch::on_wine_runtime() {
-            crate::shadow::trim_excess_windows();
-        }
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -666,31 +663,6 @@ fn sweep() {
         trim_buffer_pools();
     }
     let video = host().and_then(|h| h.video_memory());
-    let vram_used_pct = video
-        .filter(|[budget, ..]| *budget > 0)
-        .map_or(0, |[budget, used, ..]| used.saturating_mul(100) / budget);
-    let wine = crate::switch::on_wine_runtime();
-    let buffer_idle_ms = if pressured {
-        if wine { 2_500 } else { 2_000 }
-    } else if crate::shadow::window_over_budget() {
-        if wine { 3_000 } else { 4_000 }
-    } else if wine {
-        6_000
-    } else {
-        u64::MAX
-    };
-    let texture_idle_ms = (wine && vram_used_pct >= 52).then_some(
-        if vram_used_pct >= 74 {
-            5_000
-        } else if vram_used_pct >= 64 {
-            8_000
-        } else {
-            15_000
-        },
-    );
-    if buffer_idle_ms < u64::MAX || texture_idle_ms.is_some() {
-        crate::descriptor::host::trim_heaps(buffer_idle_ms, texture_idle_ms);
-    }
     crate::pool::room(video);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
@@ -11808,9 +11780,9 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(vram_keep_for(100 * gib, 95 * gib, false), (3_000, 11 * gib));
         assert_eq!(vram_keep_for(100 * gib, 120 * gib, false), (3_000, 36 * gib));
         // Tight / 8 GiB / Wine thresholds start trimming earlier.
-        assert_eq!(vram_keep_for(100 * gib, 61 * gib, true).0, 600_000);
-        assert_eq!(vram_keep_for(100 * gib, 65 * gib, true), (5_000, 9 * gib));
-        assert_eq!(vram_keep_for(100 * gib, 80 * gib, true), (2_000, 16 * gib));
+        assert_eq!(vram_keep_for(100 * gib, 75 * gib, true).0, 600_000);
+        assert_eq!(vram_keep_for(100 * gib, 80 * gib, true), (5_000, 10 * gib));
+        assert_eq!(vram_keep_for(100 * gib, 90 * gib, true), (2_000, 12 * gib));
         assert_eq!(vram_keep_for(0, 7, false).0, 5_000);
     }
 

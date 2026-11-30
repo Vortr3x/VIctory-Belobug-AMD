@@ -77,10 +77,7 @@ const MOST: u64 = 512 << 20;
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Read once, here: the switch of renderer port #1.
-    *ON.get_or_init(|| match std::env::var("VICTORY_PORT_CONSTANTS").ok().as_deref().map(str::trim) {
-        Some("1") => true,
-        _ => false,
-    })
+    *ON.get_or_init(|| matches!(std::env::var("VICTORY_PORT_CONSTANTS").ok().as_deref().map(str::trim), Some("1")))
 }
 
 /// A stretch of title memory opened as a heap through a view of ours.
