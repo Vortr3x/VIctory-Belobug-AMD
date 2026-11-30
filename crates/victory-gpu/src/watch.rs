@@ -996,13 +996,20 @@ fn note_shared(written: &[(usize, u16)]) -> u64 {
     now
 }
 
+/// Whether view memory is skipped before calling `GetWriteWatch` (`VIEWS` /
+/// `PROTECTED`): enabled with renderer port #6 (`VICTORY_PORT_GUARD=1`), and
+/// always on Wine so ~340 refused `GetWriteWatch` calls per frame on view
+/// memory do not enter ntdll's virtual lock.
+fn skip_view_askings() -> bool {
+    port_guard() || crate::switch::on_wine_runtime()
+}
+
 /// Whether the kernel would refuse to ask about `[start, end)` for its view
-/// memory (renderer port #6): read-only by our hand, or known a view
-/// ([`VIEWS`]). Such a range is left to [`writes`], which goes to the guards
-/// at once; asked with others it failed their asking too, which was then
-/// asked again by halves.
+/// memory: read-only by our hand, or known a view ([`VIEWS`]). Such a range is
+/// left to [`writes`], which goes to the guards at once; asked with others it
+/// failed their asking too, which was then asked again by halves.
 fn refused_as_view(start: usize, end: usize) -> bool {
-    if !port_guard() || !light() {
+    if !skip_view_askings() || !light() {
         return false;
     }
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
@@ -1821,7 +1828,7 @@ static PLACEHOLDERS: Bits = Bits::new();
 /// Whether a block of `[first, last)` is known view memory and the kernel
 /// need not be asked ([`VIEWS`]).
 fn known_views(first: usize, last: usize) -> bool {
-    port_guard() && light() && VIEWS.any(first, last)
+    skip_view_askings() && light() && VIEWS.any(first, last)
 }
 
 /// Whether `[at, at + len)` is already clean/protected/known view memory or wholly absent,
@@ -1838,7 +1845,7 @@ pub(crate) fn skip_ask_ahead(at: usize, len: usize, guarded: bool) -> bool {
     if guarded && published(at, end) {
         return true;
     }
-    port_guard() && light() && (VIEWS.any(first, last) || (guarded && PROTECTED.all(first, last)))
+    skip_view_askings() && light() && (VIEWS.any(first, last) || (guarded && PROTECTED.all(first, last)))
 }
 
 /// A bit per block of the address space, in pieces made when first needed
@@ -3023,11 +3030,10 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
     }
     let rest = rest();
+    if skip_view_askings() && !VIEWS.all(first, last) {
+        (first..last).for_each(|block| VIEWS.set(block));
+    }
     if port_guard() {
-        // (Renderer port #6: known for a view from now on.)
-        if !VIEWS.all(first, last) {
-            (first..last).for_each(|block| VIEWS.set(block));
-        }
         return Some(guard_shared(first, last, &came, rest));
     }
     let mut g = guards_timed();
