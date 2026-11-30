@@ -1,60 +1,69 @@
-# VIctory на Linux / Wine / Proton
+# VIctory on Linux / Wine / Proton
 
-Форк [VIctory](https://github.com/Marvisak/VIctory) — слоя совместимости, который
-запускает тайтлы Xbox Series X|S на PC из файлов, которые пользователь достаёт
-сам. Этот форк нацелен на запуск **GTA VI (Xbox build 1.0.2.1)** на Linux через
-**Proton / Wine + vkd3d-proton (RADV)** и на снижение потребления VRAM/RAM.
+**English** | [Русский](README.ru.md)
 
-> В репозитории нет файлов игры, кода игры и ассетов. Нужна своя копия.
-> Проект не связан с разработчиком и издателем игры. Лицензия — GPL-3.0-or-later.
+A fork of [VIctory](https://github.com/Marvisak/VIctory) — a compatibility layer
+that runs Xbox Series X|S titles on a PC from files the user supplies. This fork
+targets **Grand Theft Auto VI (Xbox build 1.0.2.1)** on Linux through
+**Proton / Wine + vkd3d-proton**, and tries to keep VRAM/RAM use in check.
 
----
-
-## Что это
-
-- Трансляция шейдеров Xbox (DXBC/DXIL + console-пакеты) в D3D12.
-- Реализация системных вызовов Xbox (XMem, DStorage, GameInput, XGameRuntime и т.д.).
-- Патчи рендерера под PC: разрешение, апскейлер, пайплайны, дескрипторы.
-- Порт рендера без эмуляции: слой читает/пишет память игры и отдаёт работу карте.
-
-Основные документы:
-
-- [docs/findings.md](docs/findings.md) — измерения и решения форка;
-- [docs/README-fxceless.md](docs/README-fxceless.md) — описание апстрима;
-- [docs/architecture.md](docs/architecture.md) — устройство слоя;
-- [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md) — трассировка лучей.
+> This repository contains no game files, code or assets. You need your own copy
+> of the game. The project is not affiliated with or endorsed by the game's
+> developer or publisher. License: GPL-3.0-or-later.
 
 ---
 
-## Требования
+## What it is
 
-- Linux x86_64, ядро с `ntsync` (желательно), драйвер Mesa RADV.
-- GPU с D3D12 / Vulkan, Shader Model 6.6 и mesh shaders.
-- CPU с AVX2.
-- Wine 11 / Proton Experimental и vkd3d-proton 3.2+.
-- RAM: комфортно 16 GiB (на 15.5 GiB возможен swap), VRAM: от 8 GiB.
-- Rust (версия закреплена в `rust-toolchain.toml`), `cargo-xwin`, MSVC-таргет.
+- Translates the console's shaders (DXBC/DXIL plus console containers) to D3D12.
+- Implements the console system calls (XMem, DStorage, GameInput, XGameRuntime,
+  …).
+- Patches the renderer for the PC: output size, upscaler, pipelines,
+  descriptors.
+- Ports the renderer instead of emulating it: the layer tracks the title's
+  graphics memory and hands the work to the card.
 
-Целевая конфигурация этого форка: **i5-9600KF, 15.5 GiB RAM, Radeon RX 6600 8 GiB,
-RADV 26.3, Proton Experimental 11.0, vkd3d-proton 3.2**.
+Further reading:
+
+- [docs/findings.md](docs/findings.md) — measurements and design decisions;
+- [docs/README-fxceless.md](docs/README-fxceless.md) — the upstream description;
+- [docs/architecture.md](docs/architecture.md) — how the layer is put together;
+- [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md) — ray tracing.
 
 ---
 
-## Сборка
+## Requirements
+
+- Linux x86_64, `ntsync` in the kernel if available, Mesa RADV (or a
+  proprietary Vulkan driver).
+- A GPU with D3D12/Vulkan, Shader Model 6.6 and mesh shaders.
+- A CPU with AVX2.
+- Wine 11 / Proton Experimental and vkd3d-proton 3.2 or newer.
+- RAM: 16 GiB or more is comfortable; 8 GiB of VRAM or more.
+- Rust (the toolchain is pinned in `rust-toolchain.toml`), `cargo-xwin`, and the
+  MSVC target.
+
+A configuration that has been used during development: AMD RX 6600 (RADV),
+Proton Experimental 11, vkd3d-proton 3.2, 16 GiB of RAM. It is a reference
+point, not a requirement.
+
+---
+
+## Build
 
 ```bash
 rustup target add x86_64-pc-windows-msvc
-cargo install cargo-xwin          # если ещё не установлен
+cargo install cargo-xwin          # if not installed yet
 
-# release (для игры)
+# release (for playing)
 cargo xwin build --release --target x86_64-pc-windows-msvc --locked -p victory
 
-# diag (диагностика: DRED, причины дропов, подробные логи)
+# diag (DRED, drop reasons, detailed logs)
 cargo xwin build --profile diag --features diagnostics \
   --target x86_64-pc-windows-msvc --locked -p victory
 ```
 
-Бинарники:
+Binaries:
 
 ```
 target/x86_64-pc-windows-msvc/release/victory.exe
@@ -63,154 +72,188 @@ target/x86_64-pc-windows-msvc/diag/victory.exe
 
 ---
 
-## Настройка
+## Configuration
 
-Создай `victory.toml` **вне репозитория** (например, рядом с игрой):
+Create `victory.toml` **outside the repository** (next to your game dump, for
+example):
 
 ```toml
 [paths]
-# Папка с дампом игры (без имени exe)
-game_dir = 'Z:\mnt\d_drive\GTA 6\GTA6.Xbox.v1.0.2.1-CYBERLEEK'
+# Directory with the game dump (not the exe itself)
+game_dir = '/path/to/game/dump'
 
-# Кэш шейдеров и пайплайнов (лучше на быстром диске)
-cache_dir = 'Z:\mnt\d_drive\victory-data\cache'
+# Shader and pipeline cache (a fast disk is better)
+cache_dir = '/path/to/victory-data/cache'
 
-# Сохранения игры
-data_dir = 'Z:\mnt\d_drive\victory-data\data'
+# Game saves
+data_dir = '/path/to/victory-data/data'
 
 test_titles = []
 ```
 
-Путь к конфигу передаётся через `VICTORY_CONFIG`.
+Paths inside the Wine prefix are usually written as `Z:\...`; native Linux
+paths work where the layer reads them itself. The config path is passed through
+`VICTORY_CONFIG`.
 
 ---
 
-## Запуск
+## Running
 
 ```bash
-WINEPREFIX="/path/to/pfx" \
-WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=n,b" \
-VICTORY_CONFIG='Z:\mnt\d_drive\GTA 6\victory-data\victory.toml' \
-"/path/to/Proton - Experimental/files/bin/wine" \
+export WINEPREFIX="$HOME/.local/share/Steam/steamapps/compatdata/<prefix>/pfx"
+export WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=n,b"
+export VICTORY_CONFIG='Z:\path\to\victory.toml'
+
+"$PROTON/files/bin/wine" \
   ./target/x86_64-pc-windows-msvc/release/victory.exe \
   run --execute --console series-s \
-  'Z:\mnt\d_drive\GTA 6\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe'
+  'Z:\path\to\game\game_scarlett_master.exe'
 ```
 
-`--console series-s` — профиль Series S (1080p, мягче картинка).
-`--console series-x` — профиль Series X.
+- `--console series-s` — Series S profile (1080p, softer image).
+- `--console series-x` — Series X profile.
 
-Первый запуск: слой переводит шейдеры на лету и собирает пайплайны, поэтому
-картинка может появиться не сразу, а мир — оставаться тёмным 1–3 минуты, пока
-стримятся текстуры. Это нормально.
+On the first run the layer translates shaders on demand and builds pipelines, so
+the picture may take a while to appear and the world can stay dark for a minute
+or two while textures stream. That is expected.
 
-### Ускорить первый запуск
+### Make the first run faster
 
 ```bash
-# перевести все шейдеры заранее (читает game_dir из victory.toml)
+# translate every shader ahead of time (reads game_dir from victory.toml)
 wine ./target/x86_64-pc-windows-msvc/release/victory.exe shaders
 
-# собрать пайплайны, которыми реально рисовали прошлые запуски
+# build the pipelines earlier runs actually drew with
 wine ./target/x86_64-pc-windows-msvc/release/victory.exe warm --used
 ```
 
-Под Wine D3D12 pipeline library не сохраняется (`CreatePipelineLibrary`
-возвращает ошибку), поэтому между запусками пайплайны держит только кэш
-vkd3d-proton (`vkd3d-proton.cache` в рабочей папке). Не удаляй его без причины.
+Under Wine the D3D12 pipeline library is not kept (`CreatePipelineLibrary` fails),
+so between runs only vkd3d-proton's own cache (`vkd3d-proton.cache` in the
+working directory) holds the pipelines. Do not delete it without a reason.
 
 ---
 
-## Что изменено для нормального рендера
+## Defaults changed for correct rendering
 
-В этом форке под Wine по умолчанию **выключены** экспериментальные ускорения,
-которые ломали картинку:
+These experiments used to be on by default under Wine and broke the picture;
+they are now opt-in (`=1`):
 
-| Переменная | По умолчанию | Почему |
+| Switch | Default | Why |
 |---|---|---|
-| `VICTORY_PORT_CONSTANTS` | `0` | in-place 32-битная память под Wine не видит записи игры → чёрный мир |
-| `VICTORY_PORT_DESCRIPTORS` | `0` | патч записи дескрипторов ещё тестируется |
-| `VICTORY_PORT_GUARD` / `PORT_JOURNAL` | `0` | ещё тестируются |
-| `VICTORY_SYNC_FINE` | `0` | ещё тестируется |
+| `VICTORY_PORT_CONSTANTS` | `0` | in-place 32-bit graphics memory does not see the title's writes under Wine → black world |
+| `VICTORY_PORT_DESCRIPTORS` | `0` | still being tested |
+| `VICTORY_PORT_GUARD` / `PORT_JOURNAL` | `0` | still being tested |
+| `VICTORY_SYNC_FINE` | `0` | still being tested |
 
-Стриминг текстур и пайплайнов приведён к значениям Windows:
+Texture and pipeline streaming use the Windows values:
 
-- `VICTORY_TEXTURE_STAGE_MS=250` (было 4 под Wine);
-- до 128 MiB текстур за проход (было 32 MiB), catch-up ×3;
-- `VICTORY_TEXTURE_ROOM_PERCENT=90` (было 52);
-- `VICTORY_CARD_ROOM_FOR_TARGETS_MB=3072` (было 1536);
-- `VICTORY_PIPELINE_WAIT_MS=500` (было 50);
-- `VICTORY_SCREEN_WAIT_MS=10000` (было 250);
-- стек воркеров компиляции пайплайнов — 64 MiB (было 16 MiB).
+- `VICTORY_TEXTURE_STAGE_MS=250` (Wine had 4);
+- up to 128 MiB of textures staged per pass (Wine had 32 MiB), catch-up ×3;
+- `VICTORY_TEXTURE_ROOM_PERCENT=90` (Wine had 52);
+- `VICTORY_CARD_ROOM_FOR_TARGETS_MB=3072` (Wine had 1536);
+- `VICTORY_PIPELINE_WAIT_MS=500` (Wine had 50);
+- `VICTORY_SCREEN_WAIT_MS=10000` (Wine had 250);
+- pipeline compiler worker stack: 64 MiB (was 16 MiB).
 
-Каждую из них всё ещё можно переопределить через `VICTORY_*`.
-
----
-
-## Известные ограничения
-
-- **Скорость.** На RX 6600 в открытом мире ориентир — единицы FPS (в меню и
-  загрузке — 30). 30 FPS в мире на этом железе недостижимы; узкие места — копии
-  памяти, `GetWriteWatch` под Wine и один поток отправки.
-- **Трассировка лучей** по умолчанию выключена. Без неё тени и интерьеры могут
-  быть слишком тёмными/светлыми; `-RayTracing` включает RT, но медленнее.
-- **Несколько compute-пайплайнов** роняют компилятор RADV/vkd3d; слой ловит
-  падение и исключает их (`cache/pipelines/warm-bad.txt`).
-- **Текстуры** первых 1–3 минут подгружаются поздно (чёрные/пустые поверхности).
-- **Pipelines** не кэшируются через D3D12 pipeline library под Wine (см. выше).
-- Далёкие объекты и листва могут мерцать; текст интерфейса иногда мыльный.
+Each of them can still be overridden with the matching `VICTORY_*` variable.
 
 ---
 
-## Если что-то не так
+## Performance on stock Proton
 
-**Чёрный экран, но окно живо**
+Do not expect a normal frame rate on stock Proton. The bottleneck is Wine, not
+the GPU:
 
-- Проверь, что `VICTORY_PORT_CONSTANTS` не `1` (по умолчанию `0`).
-- Попробуй `VICTORY_OUTPUT=1920x1080`.
-- Посмотри лог: строки `renderer port 1`, `no host pipeline`, `device removed`.
+- The layer has to find out which parts of the title's memory changed every
+  frame. On Windows it uses `GetWriteWatch`; under Wine that call walks the
+  **whole VMA list** — O(VMAs). With tens of thousands of mappings one call costs
+  around 0.1 ms, and the layer makes many calls per frame, so memory tracking
+  alone costs tens of milliseconds of CPU time per frame.
+- The layer also copies and compares memory that the title and the card share.
+  That is the second large CPU cost.
+- Stock Proton does not keep the D3D12 pipeline library under Wine, so
+  pipelines are rebuilt on every run.
+- vkd3d-proton's DXBC/DXIL compiler is single-threaded per pipeline; building
+  thousands of pipelines takes minutes on the first run.
 
-**Пропали модели / часть геометрии**
+The fork carries Wine-side experiments that reduce the write-watch cost
+(registering write watches, coalescing regions, a reader/writer lock in
+`ntdll`), but they are not part of stock Proton. Without them the world runs at
+single-digit FPS even on a fast GPU; the card is idle most of the time and the
+CPU is busy in memory tracking. If you need more FPS, the work is in Wine
+(`GetWriteWatch`, `NtGetWriteWatch`, write-watch registration), not in the
+renderer.
 
-- Не запускай с устаревшим `cache/pipelines/warm-bad.txt`: удали файл или
-  запусти с `VICTORY_WARM_BAD=0`.
-- Увеличь `VICTORY_PIPELINE_WAIT_MS=500` (или больше).
-- Прогони `victory warm --used`.
+Menus and loading screens are frame-capped and usually fine; the in-world frame
+rate is limited by the above.
 
-**Долго чёрный мир после загрузки**
+---
 
-- Это стриминг ~20 000 текстур. Дай 2–3 минуты; проверь в логе
-  `textures picked by index: ... uploaded ... waiting`.
+## Known limitations
 
-**Мало RAM / aggressive swap**
+- **Speed.** In-world FPS is limited by memory tracking and copies under Wine
+  (see above). The GPU often waits with nothing queued.
+- **Ray tracing** is off by default. Without it, shadows and interiors can be
+  too dark or too bright; `-RayTracing` enables RT at a large cost.
+- **A few compute pipelines crash the RADV/vkd3d-proton compiler.** The layer
+  catches the crash and leaves them out (`cache/pipelines/warm-bad.txt`). Some
+  streaming or culling work may be missing because of this.
+- **Textures** keep streaming for the first minutes; surfaces can be black or
+  empty until then.
+- **Pipelines** are not cached through the D3D12 pipeline library under Wine.
+- Distant objects and foliage can flicker; some UI text is blurry.
 
-- `VICTORY_RESIDENCY=1` (по умолчанию под Wine) ограничивает prefetch.
-- Уменьши `VICTORY_TEXTURE_STAGE_MS`, `VICTORY_TEXTURE_ROOM_PERCENT`,
-  `VICTORY_SHADOW_*` при необходимости.
+---
 
-**Диагностика**
+## Troubleshooting
+
+**Black screen, but the window is alive**
+
+- Make sure `VICTORY_PORT_CONSTANTS` is not `1` (it is `0` by default).
+- Try `VICTORY_OUTPUT=1920x1080`.
+- Look for `renderer port 1`, `no host pipeline`, `device removed` in the log.
+
+**Models or geometry are missing**
+
+- Do not keep a stale `cache/pipelines/warm-bad.txt`: delete it, or run with
+  `VICTORY_WARM_BAD=0`. Entries without a fingerprint apply to every run.
+- Raise `VICTORY_PIPELINE_WAIT_MS` (500 or more).
+- Run `victory warm --used`.
+
+**The world stays dark for a long time after loading**
+
+- Tens of thousands of texture slots are streaming. Give it 2–3 minutes and
+  check `textures picked by index: ... uploaded ... waiting` in the log.
+
+**Little RAM / heavy swapping**
+
+- `VICTORY_RESIDENCY=1` (the default under Wine) limits prefetch.
+- Lower `VICTORY_TEXTURE_STAGE_MS` and `VICTORY_TEXTURE_ROOM_PERCENT` if needed.
+
+**Diagnostics**
 
 ```bash
-VICTORY_D3D12_DRED=light   # отчёт о device removed (нужна сборка diag)
-VICTORY_PANEL=1            # HUD с памятью и таймингами
+VICTORY_D3D12_DRED=light   # device-removed report (diag build)
+VICTORY_PANEL=1            # HUD with memory and timings
 ```
 
-Полный список переключателей — в комментариях там, где они читаются, и в
+The full list of switches is in the comments where they are read, and in
 [docs/README-fxceless.md](docs/README-fxceless.md).
 
 ---
 
-## Лицензия и благодарности
+## License and credits
 
-GPL-3.0-or-later, см. [LICENSE](LICENSE). Исключение для одного файла описано в
+GPL-3.0-or-later, see [LICENSE](LICENSE). The one exception is described in
 [docs/asset-policy.md](docs/asset-policy.md).
 
-Проект стоит на работе:
+This tree stands on the work of:
 
-- **VIctory** — Marvisak и контрибьюторы;
-- **fxceless/victory-fork** — основа этого форка;
-- **DexNom/VIctory** — RT, cube gradients, sparse textures;
+- **VIctory** by Marvisak and its contributors;
+- **fxceless/victory-fork** — the base of this fork;
+- **DexNom/VIctory** — ray tracing, cube gradients, sparse textures;
 - **Belobug/VIctory-Belobug-AMD** — ambient light, pipeline workers;
 - **FQY55kai/ZJOU-VICTORY**, **myokex/victory-amd**, **Geckomacabre**,
-  **cxy0072019-sketch** и другие — см. историю коммитов.
+  **cxy0072019-sketch** and others — see the commit history.
 
-Изменения этого форка делались с помощью Claude Code и OpenCode.
+Changes in this fork were made with Claude Code and OpenCode.
