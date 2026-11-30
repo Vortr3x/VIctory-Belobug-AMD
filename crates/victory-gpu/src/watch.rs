@@ -2155,6 +2155,23 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
     let g = guards_shared();
     let waited = began.elapsed();
     port6_count(P6_FAULT_WAIT_NS, waited.as_nanos() as u64);
+    // Stack fast path: 99%+ of faults hit non-aliased blocks, avoiding any
+    // heap `Vec` allocation inside the VEH handler.
+    {
+        let single = [block];
+        let _claims = Claims::wait_for(&single);
+        if !g.protected.contains(block) {
+            return (0, waited);
+        }
+        if !g.aliased.contains(block) {
+            let opened = open_given(&g, at, at + 1, None);
+            if opened != 0 {
+                g.opened(block);
+                port6_count(P6_FAULTS, 1);
+            }
+            return (opened, waited);
+        }
+    }
     let mut views: Vec<usize> = vec![block];
     loop {
         let _claims = Claims::wait_for(&views);
@@ -2697,19 +2714,19 @@ impl Guards {
         let rest = rest();
         let wine = crate::switch::on_wine_runtime();
         let tolerance = std::time::Duration::from_millis(if wine { 2_500 } else { 50 });
+        let now = std::time::Instant::now();
         let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
         if opened.len() >= MANY {
             let keep = std::time::Duration::from_millis(50).max(hot_rest() + tolerance);
-            opened.retain(|_, o| o.at.elapsed() < keep);
+            opened.retain(|_, o| now.saturating_duration_since(o.at) < keep);
             if opened.len() >= MANY {
                 opened.clear();
             }
         }
         put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
-        let now = std::time::Instant::now();
         let hot = match opened.get(&block) {
             // Written again within its rest and a little more: hotter.
-            Some(o) if !hot_rest().is_zero() && now.duration_since(o.at) < o.rest(rest) + tolerance => {
+            Some(o) if !hot_rest().is_zero() && now.saturating_duration_since(o.at) < o.rest(rest) + tolerance => {
                 port6_count(P6_HOT, 1);
                 o.hot.saturating_add(1).min(16)
             }
@@ -4136,13 +4153,18 @@ pub fn title_memory_freed(at: usize, len: usize) {
     crate::host::card_steps::invalidate_mapped_range(at, len);
     forget_holes(at, len);
     if len != 0 {
+        crate::gpu_ro::set_range(at, len, false);
         let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
         forget_views(first, last);
         forget_placeholders(first, last);
     } else {
+        let end_bytes = allocation_end(at, at);
+        if end_bytes > at {
+            crate::gpu_ro::set_range(at, end_bytes - at, false);
+        }
         let first = at / BLOCK;
         if VIEWS.any(first, first + 1) || PLACEHOLDERS.any(first, first + 1) {
-            let last = allocation_end(at, at).div_ceil(BLOCK).max(first + 1);
+            let last = end_bytes.div_ceil(BLOCK).max(first + 1);
             forget_views(first, last);
             forget_placeholders(first, last);
         }

@@ -1222,12 +1222,42 @@ impl Staging {
     /// since the last time (and is mapped at all).
     pub(crate) fn refresh(&self) {
         use std::sync::atomic::Ordering::Relaxed;
+        let (us, read) = self.refresh_quiet();
+        let preparing = &crate::host::PREPARING;
+        preparing[2].fetch_add(us, Relaxed);
+        preparing[3].fetch_add(read as u64, Relaxed);
+    }
+
+    /// Like [`Staging::refresh`], returning `(microseconds, bytes_read)` so
+    /// block-claimed front passes can batch shared counter updates once per block.
+    pub(crate) fn refresh_quiet(&self) -> (u64, usize) {
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
         let read = self.refresh_now();
-        let preparing = &crate::host::PREPARING;
-        preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
-        preparing[3].fetch_add(read as u64, Relaxed);
+        (started.elapsed().as_micros() as u64, read)
+    }
+
+    /// Whether [`Staging::refresh`] is likely to read the texture (a long
+    /// item), estimated without blocking: exact, never hashed, or under the
+    /// guard hot / on its hash turn. Used only for scheduling order in the
+    /// front pass.
+    pub(crate) fn likely_read(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Ok(last) = self.last.try_lock() else {
+            return false;
+        };
+        if self.once.load(Relaxed) {
+            return last.hash.is_none();
+        }
+        let frame = crate::frame::current();
+        let turn = frame.wrapping_add((self.memory as usize >> 16) as u64).is_multiple_of(8);
+        let hot = hot_textures() && (last.hot_until == 0 || frame < last.hot_until);
+        last.asked == 0 || turn || hot
+    }
+
+    /// Bytes of title memory read when this staging buffer refreshes.
+    pub(crate) fn read_len(&self) -> usize {
+        self.read
     }
 
     /// Returns the bytes of title memory read.

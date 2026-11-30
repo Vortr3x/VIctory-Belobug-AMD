@@ -1819,6 +1819,11 @@ fn spin(there: impl Fn() -> bool) {
 
 /// How many threads are kept for [`wide`] (cached once; avoids calling
 /// `available_parallelism` thousands of times per frame).
+/// Number of wide helper threads in the shared pool (`VICTORY_WIDE_THREADS`).
+pub(crate) fn helpers() -> usize {
+    wide_threads()
+}
+
 fn wide_threads() -> usize {
     static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *THREADS.get_or_init(|| {
@@ -3701,6 +3706,24 @@ impl Shadow {
         if len == 0 {
             return;
         }
+        // Console GPU-read-only sub-regions (e.g. 0x8404 CPU constant/table ring
+        // packed inside a 174 MiB mixed pool) cannot be written by shaders; trim
+        // them out so only GPU-RW sub-ranges enter pending/card_steps/land.
+        if crate::gpu_ro::enabled() {
+            let from = address as usize;
+            let to = from.saturating_add(len as usize);
+            if crate::gpu_ro::overlaps(from, to) {
+                let mut any = false;
+                for (a, b) in crate::gpu_ro::writable_parts(from, to) {
+                    any = true;
+                    list.defer_gpu_write(self, a, b - a);
+                }
+                if any {
+                    self.written.store(true, Ordering::Relaxed);
+                }
+                return;
+            }
+        }
         // Always register `defer_gpu_write` even when `wc_no_readback()` is
         // true: skipping `pending` and `constant_producers` would let later
         // CPU `update_as`/`copy_stale` refreshes clobber in-flight GPU-written
@@ -4770,6 +4793,16 @@ impl Shadow {
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
+                if crate::gpu_ro::enabled() && crate::gpu_ro::overlaps(from, to) {
+                    if crate::gpu_ro::covers_whole(from, to) {
+                        return self.copy(from, to);
+                    }
+                    let mut total = 0;
+                    for (a, b, is_ro) in crate::gpu_ro::split_runs(from, to) {
+                        total += if is_ro { self.copy(a, b) } else { self.take_landed(a, b) };
+                    }
+                    return total;
+                }
                 return self.take_landed(from, to);
             }
             return self.copy(from, to);
@@ -4905,6 +4938,12 @@ impl Shadow {
     /// ([`cards`]).
     pub(crate) fn carded(&self) -> bool {
         self.card.is_some()
+    }
+
+    /// Whether shaders store in it by address what is not declared
+    /// ([`Shadow::keep_stores`]).
+    pub(crate) fn stores_kept(&self) -> bool {
+        self.changes_only.load(Ordering::Relaxed)
     }
 
     /// Shaders store in it what is not declared: from here on only the dwords

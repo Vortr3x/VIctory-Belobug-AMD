@@ -257,6 +257,9 @@ struct Pool<B> {
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, and when each may be used again.
     resting: VecDeque<(u64, Piece)>,
+    /// Bytes of the pieces resting: free in the blocks, but not to be taken
+    /// until each has rested ([`REST`]).
+    resting_bytes: u64,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -272,7 +275,15 @@ impl<B: Clone> Pool<B> {
     }
 
     const fn with_block(block_bytes: u64, most: usize) -> Pool<B> {
-        Pool { block_bytes, blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Pool {
+            block_bytes,
+            blocks: Vec::new(),
+            resting: VecDeque::new(),
+            resting_bytes: 0,
+            spare: 0,
+            most,
+            retry_growth_at: 0,
+        }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -372,6 +383,7 @@ impl<B: Clone> Pool<B> {
 
     fn give(&mut self, piece: Piece, now: u64) {
         let rest = if !cfg!(test) && (crate::on_wine() || tight_ram()) { 1_000 } else { REST };
+        self.resting_bytes += piece.len;
         self.resting.push_back((now + rest, piece));
     }
 
@@ -390,6 +402,7 @@ impl<B: Clone> Pool<B> {
             && ready <= now
         {
             self.resting.pop_front();
+            self.resting_bytes -= piece.len;
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
                 any |= block.free.whole(block_bytes);
@@ -439,11 +452,15 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
 
-/// Bytes of the texture blocks no texture holds: the card's memory in use
-/// by us that new textures take first.
+/// Bytes of the texture blocks no texture holds and no piece lies resting in:
+/// the card's memory in use by us that new textures take first. Resting pieces
+/// are excluded until they finish resting so budget accounting does not
+/// over-credit unusable holes.
 pub(crate) fn texture_room() -> u64 {
     let pool = lock(&TEXTURES);
-    (pool.blocks() as u64 * pool.block_bytes).saturating_sub(HELD.load(Ordering::Relaxed))
+    (pool.blocks() as u64 * pool.block_bytes)
+        .saturating_sub(HELD.load(Ordering::Relaxed))
+        .saturating_sub(pool.resting_bytes)
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -705,9 +722,20 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 
+/// The private data key attached to textures cut from a pool block.
+const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+
+/// Whether `texture` was cut from a pool block (a placed resource), not a
+/// standalone committed allocation: only placed pooled textures may receive
+/// an aliasing barrier.
+pub(crate) fn pooled(texture: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: a size query of private data; nothing is written except `size`.
+    unsafe { texture.GetPrivateData(&KEY, &mut size, None) }.is_ok()
+}
+
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
     let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.

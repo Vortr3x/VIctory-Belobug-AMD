@@ -76,6 +76,19 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// Console GPU-read-only protection bits (`0x1000` read-only, `0x8000`
+/// execute-read) without any GPU-write bit (`0x2000` read-write, `0x10000`
+/// execute-read-write), on CPU-writable (`PAGE_READWRITE`) memory.
+///
+/// Matches CPU-only-written constant/table rings (e.g. `0x8404`) while
+/// conservatively excluding placeholders (`0x1`, `0x801`) and all GPU-RW
+/// pools (`0x2004`, `0x2404`, `0x22004`, `0x42404`, `0x10404`).
+fn is_gpu_readonly(protect: u32) -> bool {
+    const GPU_RO_BITS: u32 = 0x1000 | 0x8000;
+    const GPU_RW_BITS: u32 = 0x2000 | 0x1_0000;
+    protect & PAGE_READWRITE != 0 && protect & GPU_RO_BITS != 0 && protect & GPU_RW_BITS == 0
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -106,7 +119,11 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one, recording
+            // its sub-region console GPU-RO protection for hybrid pool split.
+            if !base.is_null() && size > 0 {
+                victory_gpu::title_memory_gpu_readonly(base as usize, size, is_gpu_readonly(asked));
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -178,6 +195,7 @@ pub extern "system" fn XMemVirtualAlloc(
             }
             victory_gpu::title_memory_allocated(at as usize, size);
         }
+        victory_gpu::title_memory_gpu_readonly(at as usize, size, is_gpu_readonly(asked));
         // Write-combined: memory the title's CPU writes and does not read.
         if asked & 0x400 != 0 {
             victory_gpu::title_memory_write_combined(at as usize, size);
