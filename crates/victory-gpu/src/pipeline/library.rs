@@ -50,7 +50,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
@@ -591,32 +591,126 @@ pub(crate) fn pipeline(
     });
     let mut storing = crate::timeline::span("pipeline: acquire library store guards");
     let _all = one_call();
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-    let _call = call("store", name);
-    storing.next("pipeline: store a PSO in the driver library");
-    // SAFETY: a live pipeline; a name already stored (a description that
-    // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
+    if stores_later() {
+        let made = Later(wide, pso.clone());
+        let stored = |Later(wide, pso)| store(library, &wide, &pso);
+        store_or_defer(&library.saving, &LATER, made, stored);
+        return Ok(pso);
     }
+    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+    storing.next("pipeline: store a PSO in the driver library");
+    store(library, &wide, &pso);
     Ok(pso)
 }
 
+/// Stores `pso` as `wide`; the caller holds [`one_call`] and a read of
+/// `saving`, in that order.
+fn store(library: &Library, wide: &HSTRING, pso: &ID3D12PipelineState) {
+    let _call = call("store", &wide.to_string_lossy());
+    // SAFETY: a live pipeline; a name already stored (a description that
+    // differs, or one made twice at once) is refused, which leaves the
+    // library as it was.
+    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok() {
+        library.added.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether a pipeline made while a save holds the library is handed out at
+/// once and stored by the save ([`store_later`]) instead of waiting for it.
+/// On by default (`VICTORY_LIBRARY_STORE_LATER=0` disables).
+fn stores_later() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_STORE_LATER").is_none_or(|v| v != "0"))
+}
+
+struct Later(HSTRING, ID3D12PipelineState);
+// SAFETY: D3D12 objects are free-threaded; moved only into/out of `LATER`.
+unsafe impl Send for Later {}
+
+static LATER: Mutex<Vec<Later>> = Mutex::new(Vec::new());
+static LATER_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn store_or_defer<T>(saving: &RwLock<()>, later: &Mutex<Vec<T>>, item: T, store: impl FnOnce(T)) {
+    let _stores = match saving.try_read() {
+        Ok(stores) => stores,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            later.lock().unwrap_or_else(|e| e.into_inner()).push(item);
+            LATER_PENDING.store(true, Ordering::Release);
+            return;
+        }
+    };
+    store(item);
+}
+
+fn drain<T, G>(later: &Mutex<Vec<T>>, locks: impl FnOnce() -> G, mut store: impl FnMut(T)) {
+    let items = std::mem::take(&mut *later.lock().unwrap_or_else(|e| e.into_inner()));
+    if items.is_empty() {
+        return;
+    }
+    let _locks = locks();
+    for item in items {
+        store(item);
+    }
+}
+
+fn store_later(library: &Library) {
+    if !LATER_PENDING.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let locks = || {
+        let all = one_call();
+        let stores = library.saving.read();
+        (all, stores.unwrap_or_else(|e| e.into_inner()))
+    };
+    let stored = |Later(wide, pso)| store(library, &wide, &pso);
+    drain(&LATER, locks, stored);
+}
+
+/// How often a save may come: `VICTORY_LIBRARY_SAVE_S` seconds, 20 by
+/// default and at least 5 (each writes the whole library).
+fn save_every() -> std::time::Duration {
+    static EVERY: OnceLock<std::time::Duration> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let seconds = std::env::var("VICTORY_LIBRARY_SAVE_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(20)
+            .max(5);
+        std::time::Duration::from_secs(seconds)
+    })
+}
+
 /// Writes the library and the early list if pipelines were added since the
-/// last save and `SAVE_EVERY` has passed (or `now`).
+/// last save and [`save_every`] has passed (or `now`).
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
     let Some(dir) = DIR.get() else { return };
     let library = library();
+    if !now {
+        let added = library.map_or(0, |l| l.added.load(Ordering::Relaxed));
+        if !USED_CHANGED.load(Ordering::Relaxed) && added == 0 && !LATER_PENDING.load(Ordering::Relaxed) {
+            return;
+        }
+        let last_ms = LAST_MS.load(Ordering::Relaxed);
+        let now_ms = crate::host::now_ms();
+        if last_ms != 0 && now_ms.saturating_sub(last_ms) < save_every().as_millis() as u64 {
+            return;
+        }
+    }
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+        if !now && last.is_some_and(|t| t.elapsed() < save_every()) {
             return;
         }
         *last = Some(std::time::Instant::now());
+        LAST_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     }
     let _saving = crate::timeline::span("pipeline: save the library and early list");
+    if let Some(library) = library {
+        store_later(library);
+    }
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
@@ -654,6 +748,9 @@ pub(crate) fn save(now: bool) {
         }
         0
     };
+    if let Some(library) = library {
+        store_later(library);
+    }
     // Through `used`: a process that asked for none yet (`victory shaders`)
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
@@ -702,7 +799,11 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
         // SAFETY: a buffer of the size the library asks for.
         return unsafe { library.Serialize(file.bytes_mut()) }.map_err(failed);
     }
-    let mut bytes = vec![0u8; size];
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    bytes.resize(size, 0);
     // SAFETY: a buffer of the size the library asks for.
     unsafe { library.Serialize(&mut bytes) }.map_err(failed)?;
     std::fs::write(tmp, &bytes)

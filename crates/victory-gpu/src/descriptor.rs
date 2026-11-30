@@ -1090,6 +1090,8 @@ struct Views {
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
+    /// Entries of views without a resource, oldest first ([`ownerless_cap`]).
+    ownerless: std::collections::VecDeque<(u32, u32)>,
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
     shape_index: std::collections::BTreeMap<Shape, u32>,
@@ -1104,6 +1106,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
+    ownerless: std::collections::VecDeque::new(),
     shapes: Vec::new(),
     shape_index: std::collections::BTreeMap::new(),
 });
@@ -1235,6 +1238,33 @@ impl Views {
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
+        let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
+        let fresh = ownerless && !self.index.contains_key(&view);
+        let words = self.entry_made(view);
+        if fresh {
+            let cap = ownerless_cap();
+            self.ownerless.push_back((words[0], words[1]));
+            while cap != 0 && self.ownerless.len() > cap {
+                let Some((i, generation)) = self.ownerless.pop_front() else { break };
+                self.free_ownerless(i, generation);
+            }
+        }
+        words
+    }
+
+    fn free_ownerless(&mut self, i: u32, generation: u32) {
+        let Some((view, current)) = self.list.get(i as usize).cloned() else {
+            return;
+        };
+        if current != generation || self.index.get(&view) != Some(&i) {
+            return;
+        }
+        self.index.remove(&view);
+        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        self.free.push(i);
+    }
+
+    fn entry_made(&mut self, view: View) -> [u32; 2] {
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {
@@ -1549,11 +1579,66 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     (!desc.is_null()).then(|| unsafe { desc.read_unaligned() })
 }
 
+/// Entries of views with no resource (CBVs, placed memory) kept at most so
+/// `Views::list` cannot grow without bound over long sessions
+/// (`VICTORY_OWNERLESS_VIEWS=<n>`, default 1,048,576; 0 = unbounded).
+fn ownerless_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_OWNERLESS_VIEWS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1 << 20)
+    })
+}
+
+/// Zeroes unused D3D12 struct alignment padding and uninitialized union tail
+/// words in placed SRV/UAV descriptions so stack garbage cannot explode
+/// `Views::shapes` past 1,048,576 and leak millions of entries into `Views::list`.
+#[inline]
+fn canonical_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
+    resource[1] = 0;
+    resource[13] = 0;
+    if !unordered {
+        desc[3] = 0;
+        let tail = match desc[1] {
+            1 | 3 | 10 => 9,
+            2 | 8 | 9 => 7,
+            4 => 8,
+            5 => 10,
+            6 => 4,
+            7 | 11 => 6,
+            _ => 10,
+        };
+        desc[tail..10].fill(0);
+    } else {
+        let tail = match desc[1] {
+            1 => 9,
+            2 => 3,
+            3 | 8 => 5,
+            4 => 4,
+            5 => 6,
+            _ => 10,
+        };
+        desc[tail..10].fill(0);
+    }
+    desc[12] = 0;
+    desc[13] = 0;
+    desc[14] = 0;
+    desc[15] = 0;
+    (resource, desc)
+}
+
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
     if let Some([lo, hi, size, _]) = words(desc) {
         let address = u64::from(lo) | u64::from(hi) << 32;
         record(handle, View::Constant(address, size));
+    } else if handle != 0 {
+        // Null CBV descriptor clears any previous record in this slot.
+        // SAFETY: the handle is a descriptor slot in a live title heap.
+        unsafe { (handle as *mut [u32; 3]).write_unaligned([0; 3]) };
+        mirror(handle);
     }
 }
 
@@ -1589,6 +1674,7 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = canonical_placed(false, resource, desc);
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -1600,6 +1686,7 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = canonical_placed(true, resource, desc);
         record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -1999,32 +2086,37 @@ mod tests {
         // A resource description and a view no other test uses.
         let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
+        let (canon_res, mut canon_srv) = canonical_placed(false, resource, desc);
+        let (_, mut canon_uav) = canonical_placed(true, resource, desc);
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
-            View::Placed(_, r, _) => *r == resource,
+            View::Placed(_, r, _) => *r == canon_res,
             _ => false,
         };
         let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
+        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == canon_res).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
             assert_eq!(view(at), Some(View::Constant(address, 512)));
             let placed = 0xd_4940_0000 + n * 0x1_0000;
             (desc[10], desc[11]) = (placed as u32, (placed >> 32) as u32);
+            (canon_srv[10], canon_srv[11]) = (placed as u32, (placed >> 32) as u32);
+            (canon_uav[10], canon_uav[11]) = (placed as u32, (placed >> 32) as u32);
             create_placed_srv(null, &resource, &desc, at);
-            assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+            assert_eq!(view(at), Some(View::Placed(false, canon_res, canon_srv)));
         }
         assert_eq!(entries(), 0, "no table entries");
         assert_eq!(shapes(), 1, "one shape for 20,000 placed views");
         // The same shape, unordered: another shape.
         create_placed_uav(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(true, resource, desc)));
+        assert_eq!(view(at), Some(View::Placed(true, canon_res, canon_uav)));
         assert_eq!(shapes(), 2);
         // Placed memory past 1 TiB (not title memory) is a table entry.
         (desc[10], desc[11]) = (0, 0x100);
+        (canon_srv[10], canon_srv[11]) = (0, 0x100);
         create_placed_srv(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+        assert_eq!(view(at), Some(View::Placed(false, canon_res, canon_srv)));
         assert_eq!(entries(), 1);
         // A record's words are the same for the same view (the host knows
         // a slot's view by them), and differ with the address.

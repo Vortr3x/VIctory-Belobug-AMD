@@ -24,7 +24,8 @@
 
 Дополнительно:
 
-- [docs/findings.md](docs/findings.md) — измерения и решения форка;
+- [AGENTS.md](AGENTS.md) — инварианты Linux/Wine/RADV и инженерное руководство;
+- [docs/findings.md](docs/findings.md) — реальные замеры и журнал проверенных решений/тупиков;
 - [docs/README-fxceless.md](docs/README-fxceless.md) — описание апстрима и полный список флагов;
 - [docs/architecture.md](docs/architecture.md) — устройство слоя;
 - [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md) — трассировка лучей.
@@ -60,11 +61,12 @@ vkd3d-proton master (`71cae09`). Это ориентир, а не требова
 rustup target add x86_64-pc-windows-msvc
 cargo install cargo-xwin          # если ещё не установлен
 
-# release (для игры)
-cargo xwin build --release --target x86_64-pc-windows-msvc --locked -p victory
+# release (для игры; x86-64-v3 включает кодогенерацию AVX2/BMI2/FMA)
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo xwin build --release \
+  --target x86_64-pc-windows-msvc --locked -p victory
 
 # diag (DRED, причины дропов, подробные логи)
-cargo xwin build --profile diag --features diagnostics \
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo xwin build --profile diag --features diagnostics \
   --target x86_64-pc-windows-msvc --locked -p victory
 ```
 
@@ -134,9 +136,9 @@ export VICTORY_CONFIG='Z:\path\to\victory.toml'
 "$PROTON/files/bin/wine" ./target/x86_64-pc-windows-msvc/release/victory.exe warm --used
 ```
 
-Под Wine D3D12 pipeline library не сохраняется (`CreatePipelineLibrary`
-возвращает ошибку), поэтому между запусками пайплайны держит только собственный
-кэш vkd3d-proton (`vkd3d-proton.cache` в рабочей папке). Не удаляй его без
+Библиотека пайплайнов D3D12 (`CreatePipelineLibrary`, инициализируемая с
+`(null, 0)`) работает под Wine / vkd3d-proton и загружает с диска 2 600+
+скомпилированных PSO вместе с `vkd3d-proton.cache`. Не удаляй эти кэши без
 причины.
 
 ---
@@ -185,9 +187,16 @@ cp build/libs/d3d12/d3d12.dll build/libs/d3d12core/d3d12core.dll \
 | --- | :---: | --- |
 | `VICTORY_PORT_DESCRIPTORS` | `1` | Напрямую помечает изменённые чанки дескрипторов (ускоряет синхронизацию с ~100 мс до ~6 мс); `=0` выключает |
 | `VICTORY_PORT_JOURNAL` | `1` | Пропускает лишние сравнения страниц при обновлении write-watch; `=0` выключает |
+| `VICTORY_PORT_GUARD` | `1` | Параллельные shared-lock guard-`VirtualProtect` + `VICTORY_GUARD_HOT=500` + фильтр view-памяти до `GetWriteWatch`; `=0` выключает |
 | `VICTORY_PORT_CONSTANTS` | `0` | Opt-in (`=1`); in-place 32-битная память под Wine не видит записи игры → чёрный мир |
-| `VICTORY_PORT_GUARD` | `0` | Opt-in (`=1`); параллельные guard-`VirtualProtect` (мусорные `GetWriteWatch` по view-памяти под Wine отсеиваются уже и при `=0`) |
-| `VICTORY_SYNC_FINE` | `0` | Opt-in (`=1`) |
+| `VICTORY_WC_NO_BACK` | `1` | Оставляет GPU-записи write-combined card-буферов на GPU при сохранённом трекинге `pending`; `=0` выключает |
+| `VICTORY_CARD_CPU_HEAP` | `1` | Хранит CPU-зеркало card-буферов в обычном хипе (`Box<[u8]>`) вместо Vulkan GTT BO + O(dirty) `DIRTY_CARDED`; `=0` выключает |
+| `VICTORY_CARD_BATCH` | `1` | Батчит GPU-хэширование/сравнение card-буферов (в ~100× меньше проходов); `=0` выключает |
+| `VICTORY_CLAMP_ENHANCED` | `1` | D3D12 Enhanced Barriers (`COMPUTE_SHADING -> EXECUTE_INDIRECT`) + `VICTORY_BATCH_EXACT/TRUST`, `VICTORY_CLAMP_FENCED`, `VICTORY_MESH_ONE_DIM=1` (фиксит чёрные пляжи/террейн) |
+| `VICTORY_HOLES_ONCE` | `30` | Кэширует незакомиченные дыры `VirtualQuery` на 30 кадров (+ кросс-сабмишен кэш `PERSISTENT_MAPPED`); `=0` выключает |
+| `VICTORY_FILE_CACHE` | `1` | Снимает `FILE_FLAG_NO_BUFFERING` на read-only открытиях, чтобы Linux page cache буферизовал чтение `.rpf`; `=0` выключает |
+| `VICTORY_ALLOCATOR_TRIM` | `1` | Пересоздаёт command allocator'ы раз в 30 с (`VICTORY_ALLOCATOR_TRIM_S`), ограничивая рост памяти драйвера; `=0` выключает |
+| `VICTORY_NO_WATCHDOG` | `1` | Отключает 15-секундный watchdog игры при тяжёлом входе в 3D-мир (`=0` возвращает); `ASSERT_EXIT` (`0x4dcbc9d`) патчится всегда |
 | `VICTORY_LEVELS_ON_DEMAND` | `0` | Opt-in (`=1`); sparse/tiled стриминг мипов может давать пропавшие поверхности или GPUVM-фолты на RADV |
 
 ### Адаптивная VRAM и стриминг
@@ -212,13 +221,24 @@ cp build/libs/d3d12/d3d12.dll build/libs/d3d12core/d3d12core.dll \
   RAM/commit; `=0` выключает).
 - **`VICTORY_AMBIENT=0.8`** под Wine (заглушка непрямого света, чтобы
   интерьеры и ночные сцены не были чёрными; `=0` выключает).
-- **`VICTORY_PIPELINE_WAIT_MS=500`**, **`VICTORY_SCREEN_WAIT_MS=10000`**, стек
-  воркеров компиляции пайплайнов — `64 MiB`.
+- **`VICTORY_PIPELINE_WAIT_MS=500`**, **`VICTORY_SCREEN_WAIT_MS=10000`**,
+  **`VICTORY_COMPUTE_WAIT_MS=10000`** (`VICTORY_COMPUTE_LATE_WAIT_MS=400`,
+  защищает одноразовый compute-шейдер лиц `61e54e90adccaf6a`),
+  **`VICTORY_LIBRARY_STORE_LATER=1`**, стек воркеров компиляции пайплайнов — `64 MiB`.
+- **Оптимизации CPU / памяти / звука:** аллокатор `mimalloc`
+  (`VICTORY_ALLOCATOR=system` отключает), `SCRATCH_CHUNK=1 MiB` с удержанием
+  тёплого пула, `VICTORY_BURY_ASIDE=1`, `VICTORY_PRELUDE_POOL=1`,
+  `VICTORY_CARD_WINDOW_IDLE_MS=30000`, 5-секундная очистка устаревших
+  placed-текстур (`STALE_GONE`), `VICTORY_DSTORAGE_PRIORITY=-1`,
+  `VICTORY_MAP_SAME=1`, AVX2 `merge_piece_avx2` + `stream_copy_avx2`,
+  двухстрочный CPU-детайлинг текстур `RowRuns`, канонизация placed-дескрипторов
+  (`VICTORY_OWNERLESS_VIEWS`), фиксы VEH-эмуляции `clzero` для Intel Coffee
+  Lake и DSP-конволюция звука (`dsp_convolve.rs` — возвращает звук телефонов,
+  радио и реверба).
 - **Дополнительные флаги для малого объёма VRAM и стабильности:**
   - `VICTORY_TEXTURE_BUDGET_MB=<MiB>` — жёсткий LRU-лимит стриминговых текстур;
   - `VICTORY_CARD_SPILL=1` — выгрузка старых GPU shadow-буферов в RAM при
-    дефиците VRAM;
-  - `VICTORY_NO_WATCHDOG=1` — отключает внутренний watchdog-таймер игры.
+    дефиците VRAM.
 
 Любой параметр по умолчанию можно переопределить через соответствующую
 переменную `VICTORY_*`.
@@ -243,18 +263,23 @@ Wine, а не в видеокарту:
   read-локов, отдельная таблица `ww_ranges` + `ww_rwlock`, fast-path
   `PAGEMAP_SCAN` без захвата `virtual_rwlock` и буфером `rgns[2048]`).
 
-Замеры на опорной системе (RX 6600, i5-9600KF, Proton Experimental 11, нативные
-1280×720 в 3D-мире):
+Замеры на опорной системе (RX 6600 8 GiB, i5-9600KF 6C/6T, 16 GiB RAM,
+Proton Experimental 11 + `proton-writewatch-fast`, нативные 1280×720 в
+210-секундных прогонах на тёплом кэше в `diag`-сборке; `release`-сборка
+работает быстрее без диагностических счётчиков):
 
-| Метрика | Стоковый Proton `ntdll.so` | Фильтр view в VIctory + `proton-writewatch-fast` |
-| --- | :---: | :---: |
-| `GetWriteWatch` (все потоки / кадр) | 130.2–186.7 мс | **2.0–2.8 мс** (~60–80×) |
-| Отклонённых `GetWriteWatch` (view-память) | 341–352 / кадр | **0 / кадр** |
-| `GetWriteWatch` (поток отправки) | 28.3–55.8 мс | **3.6–3.7 мс** |
-| Синхронизация дескрипторов (Port 2) | 11.5–20.1 мс | **~6.3 мс** |
-| Подготовка кадра (`preparing per frame`) | 186–287 мс | **111–126 мс** |
-| **FPS в 3D-мире (нативные 720p)** | 3.3–5.1 fps | **7.0–7.8 fps** |
-| Ошибки GPU / VRAM | 0 | **0** (`~5.2 / 6.5 GiB` VRAM) |
+| Метрика | Стоковый Proton `ntdll.so` | Волна 1 (`foxhound` + `proton-writewatch-fast`) | Волна 2 (`victory-amd` + `Whiplash` + `x86-64-v3`) |
+| --- | :---: | :---: | :---: |
+| `GetWriteWatch` (все потоки / кадр) | 130.2–186.7 мс | 2.0–2.9 мс | **~3.0 мс** (0 отклонённых) |
+| Проходы хэширования / сравнения card | 1 353 / 58 | 14 / 5 | **14 / 5** |
+| Создано upload BO за 210 с | — | 8 435 (5 460 MB) | **1 864 (2 625 MB)** (**в 4.5× меньше**) |
+| Занято Shared GPU памяти (GTT) | — | 4 279 MB | **3 660 MB** (**−619 MB**) |
+| Живые хост-текстуры (VRAM) | — | 3 507 MB | **3 012 MB** (**−495 MB**) |
+| Таблица уникальных дескрипторов | — | 20 MB | **10 MB** (**в 2× меньше**) |
+| Открывающая 3D-сцена (`700–980` draws) | — | медиана 3.6 fps (`175–721 мс`) | **медиана 8.7 fps** (`106–146 мс`, **2.4×**) |
+| **Средний / медианный / пик 3D FPS (`diag`)** | 3.3–5.1 fps | 4.39 / 4.40 / 7.4 fps | **5.60 / 5.80 / 9.4 fps** |
+| Загружено PSO из pipeline library | 0 | 2 669+ | **2 669+** |
+| Краши / ошибки GPU | 0 | 0 | **0** |
 
 Меню и экраны загрузки ограничены по FPS и работают плавно; скорость в 3D-мире
 после патча в основном упирается в оставшиеся вызовы `VirtualProtect` и
@@ -273,8 +298,6 @@ CPU-копии shadow-буферов.
   обновиться до vkd3d-proton master (см. [vkd3d-proton](#vkd3d-proton)).
 - **Текстуры** стримятся первые 1–3 минуты; поверхности могут оставаться
   тёмными или пустыми до разбора стартовой очереди.
-- **Пайплайны** не кэшируются через D3D12 `CreatePipelineLibrary` под Wine
-  (между запусками сохраняется только `vkd3d-proton.cache`).
 - Далёкие объекты и листва могут мерцать; часть текста интерфейса бывает мыльной.
 
 ---
@@ -349,5 +372,16 @@ GPL-3.0-or-later, см. [LICENSE](LICENSE). Единственное исклю�
 - **Belobug/VIctory-Belobug-AMD** — ambient light, pipeline workers;
 - **camqu9/Victory-Belobug-Micro** — идеи адаптивного mip-cap, LRU-бюджета
   текстур, выгрузки card-буферов и отключения watchdog;
+- **readmet3xt-lab/foxhound** — фикс vkd3d-proton `CreatePipelineLibrary(null, 0)`,
+  батчевое хэширование card-буферов, `mimalloc`, `BURY_ASIDE`, `PRELUDE_POOL`,
+  параллельный AVX2 upload, `ROOM_REAL`, `WC_NO_BACK`;
+- **eikkapine/victory-amd** — Enhanced Barriers для indirect-clamp и `BATCH_EXACT/TRUST/FENCED`,
+  `SCRATCH_CHUNK=1 MiB`, zero-GTT `CardCpu::Cpu`, `DIRTY_CARDED`,
+  `PERSISTENT_MAPPED` + `LevelIndex`, `HOLES_ONCE`, `merge_piece_avx2`,
+  `canonical_placed`, `Pipeline::cached_host`, `VICTORY_MESH_ONE_DIM`,
+  `VICTORY_FILE_CACHE`, `ASSERT_EXIT`, `dsp_convolve`;
+- **Whiplash** — фикс трекинга `pending` для `VICTORY_WC_NO_BACK` (`FIX-05`),
+  фиксы VEH `clzero` под Intel, `VICTORY_ALLOCATOR_TRIM`, двухстрочный
+  CPU-детайлинг `RowRuns`, `VICTORY_DSTORAGE_PRIORITY`, правила `AGENTS.md`/`findings.md`;
 - **FQY55kai/ZJOU-VICTORY**, **myokex/victory-amd**, **Geckomacabre**,
   **cxy0072019-sketch** и другие — см. историю коммитов.

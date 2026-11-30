@@ -414,10 +414,19 @@ fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
     })
 }
 
+/// Sentinel value for [`Pipeline::cached_host`] indicating the pipeline
+/// permanently has no host pipeline (lock-free negative cache).
+#[cfg(windows)]
+const HOST_NEGATIVE: usize = 1;
+
 #[repr(C)]
 struct Pipeline {
     object: Object,
     packet: [u32; 8],
+    /// Fast lock-free host pipeline pointer cache:
+    /// `0` = pending, `1` = negative cache, `> 1` = `*const host::HostPipeline`.
+    #[cfg(windows)]
+    cached_host: std::sync::atomic::AtomicUsize,
     /// Each used stage's container.
     shaders: Vec<Arc<Shader>>,
     /// Whether a list has bound it yet (its shaders are logged then).
@@ -435,6 +444,7 @@ const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
 
+#[inline]
 fn pipeline<'a>(this: This) -> &'a Pipeline {
     // SAFETY: the title passes one of our pipelines.
     unsafe { &*this.cast::<Pipeline>() }
@@ -447,7 +457,9 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    if p.bound.load(std::sync::atomic::Ordering::Relaxed)
+        || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
         return;
     }
     let frame = crate::frame::current();
@@ -460,11 +472,40 @@ pub(crate) fn bound(this: This) {
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
 #[cfg(windows)]
+#[inline]
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    let p = pipeline(this);
+    let cached = p.cached_host.load(std::sync::atomic::Ordering::Acquire);
+    if cached > HOST_NEGATIVE {
+        // SAFETY: `p.host` (`Arc<make::Pending>`) owns the `OnceLock<Option<HostPipeline>>`
+        // for the entire lifetime of `Pipeline`, and its address is immutable once set.
+        return Some(unsafe { &*(cached as *const host::HostPipeline) });
+    }
+    if cached == HOST_NEGATIVE {
+        return None;
+    }
+    host_pipeline_slow(p)
+}
+
+#[cfg(windows)]
+#[cold]
+fn host_pipeline_slow(p: &Pipeline) -> Option<&host::HostPipeline> {
+    match make::ready_state(&p.host) {
+        make::ReadyState::Ready(hp) => {
+            p.cached_host
+                .store(std::ptr::from_ref(hp) as usize, std::sync::atomic::Ordering::Release);
+            Some(hp)
+        }
+        make::ReadyState::Failed => {
+            p.cached_host
+                .store(HOST_NEGATIVE, std::sync::atomic::Ordering::Release);
+            None
+        }
+        make::ReadyState::Pending => None,
+    }
 }
 
 /// Host pipelines queued and not made yet.
@@ -592,6 +633,8 @@ fn hand_out(
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
+        #[cfg(windows)]
+        cached_host: std::sync::atomic::AtomicUsize::new(0),
         #[cfg(windows)]
         host,
         #[cfg(windows)]

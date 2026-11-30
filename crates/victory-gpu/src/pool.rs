@@ -174,11 +174,34 @@ impl Ranges {
     }
 
     /// The lowest place for `len` bytes at a multiple of `align`.
+    #[cfg(test)]
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
         let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
         })?;
+        self.0.remove(&start);
+        if at > start {
+            self.0.insert(start, at - start);
+        }
+        if at + len < start + size {
+            self.0.insert(at + len, start + size - at - len);
+        }
+        Some(at)
+    }
+
+    /// Smallest-sufficient free span for `len` bytes at a multiple of `align`
+    /// (best-fit, tie-breaking by lowest offset). Reduces block fragmentation
+    /// so low-occupancy tail blocks drain to empty and return VRAM.
+    fn take_best_fit(&mut self, len: u64, align: u64) -> Option<u64> {
+        let mut best: Option<(u64, u64, u64)> = None;
+        for (&start, &size) in &self.0 {
+            let at = start.next_multiple_of(align);
+            if at + len <= start + size && best.is_none_or(|(_, best_size, _)| size < best_size) {
+                best = Some((start, size, at));
+            }
+        }
+        let (start, size, at) = best?;
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -279,7 +302,7 @@ impl<B: Clone> Pool<B> {
         for (i, block) in self.blocks.iter_mut().enumerate() {
             if let Some(block) = block
                 && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
+                && let Some(start) = block.free.take_best_fit(len, align)
             {
                 found = Some((i, start));
                 break;
@@ -290,14 +313,14 @@ impl<B: Clone> Pool<B> {
             let mut unripe: Vec<(u64, usize)> =
                 self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
             unripe.sort_unstable();
-            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take_best_fit(len, align)?)));
         }
         let (i, start) = match found {
             Some(found) => found,
             None => {
                 let memory = self.grow(now, &mut make)?;
                 let i = self.add(memory, ripe.started);
-                (i, self.blocks[i].as_mut()?.free.take(len, align)?)
+                (i, self.blocks[i].as_mut()?.free.take_best_fit(len, align)?)
             }
         };
         if ripe.ahead > 0 {

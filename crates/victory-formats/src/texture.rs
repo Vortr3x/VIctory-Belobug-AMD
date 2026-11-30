@@ -707,58 +707,150 @@ impl Layout {
         if tiled_len < tiled_need as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
         }
-        let linear = self.desc.swizzle == Swizzle::LINEAR;
-        // The row and depth contribute one common base to every column, so
-        // the same contiguous runs repeat on every row, including mip tails.
-        let mut runs = Vec::new();
-        if !linear {
-            let mut first_linear = 0;
-            let mut first_tiled = self.column(m, 0) as usize;
-            for x in 1..m.width {
-                let offset = self.column(m, x) as usize;
-                let at = x as usize * n;
-                if offset != first_tiled + (at - first_linear) {
-                    runs.push((first_tiled, first_linear, at - first_linear));
-                    first_tiled = offset;
-                    first_linear = at;
+        // All checks are done; the copies below only touch the buffers the
+        // checks sized, so an error above leaves `dst` untouched.
+        if self.desc.swizzle == Swizzle::LINEAR {
+            for z in 0..depth {
+                let (s, _) = self.split(first + z);
+                let base = u64::from(s) * self.slice_size + m.offset;
+                for y in 0..m.height {
+                    let tiled_row = (base + u64::from(y) * u64::from(m.pitch) * n as u64) as usize;
+                    let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                    copy_run::<DETILE>(src, dst, tiled_row, linear_row, bytes);
                 }
             }
-            runs.push((first_tiled, first_linear, bytes - first_linear));
+            return Ok(());
         }
-        // A mip can end partway through the last run. Check the other runs
-        // once so each row can copy them as fixed-size chunks.
-        let (body, last) = runs.split_at(runs.len().saturating_sub(1));
-        let chunk_size = body.first().map(|run| run.2).filter(|&size| {
-            body.iter()
-                .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
-        });
-        for z in 0..depth {
+
+        // Precompute uniform row runs once and pair adjacent rows when detiling
+        // narrow runs (4/8 bytes) to double read parallelism and halve loop overhead.
+        let Some(plan) = RowRuns::new(self, m, n) else {
+            self.walk_scanned::<DETILE>(src, dst, m, first, row_pitch, depth_pitch, n, bytes);
+            return Ok(());
+        };
+        let row_off: Vec<_> = (0..m.height).map(|y| self.row(m, y, 0)).collect();
+        match plan.w {
+            4 => self.walk_rows::<4, DETILE>(src, dst, m, first, row_pitch, depth_pitch, &plan, &row_off),
+            8 => self.walk_rows::<8, DETILE>(src, dst, m, first, row_pitch, depth_pitch, &plan, &row_off),
+            16 => self.walk_rows::<16, DETILE>(src, dst, m, first, row_pitch, depth_pitch, &plan, &row_off),
+            _ => self.walk_rows::<32, DETILE>(src, dst, m, first, row_pitch, depth_pitch, &plan, &row_off),
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_rows<const W: usize, const DETILE: bool>(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        m: &Mip,
+        first: u32,
+        row_pitch: usize,
+        depth_pitch: usize,
+        plan: &RowRuns,
+        row_off: &[u64],
+    ) {
+        let body = &plan.cols;
+        let pair = DETILE && W <= 8 && m.height >= 2;
+        for z in 0..m.depth {
+            let (s, inner) = self.split(first + z);
+            let base = u64::from(s) * self.slice_size
+                + m.offset
+                + u64::from(self.pattern[2][inner as usize]);
+            let z_lin = z as usize * depth_pitch;
+            let height = m.height as usize;
+            let mut y = 0;
+            if pair {
+                while y + 1 < height {
+                    let ta = (base + row_off[y]) as usize;
+                    let tb = (base + row_off[y + 1]) as usize;
+                    let la = z_lin + y * row_pitch;
+                    let lb = z_lin + (y + 1) * row_pitch;
+                    copy_row_tail::<DETILE>(src, dst, ta, la, plan);
+                    copy_row_tail::<DETILE>(src, dst, tb, lb, plan);
+                    copy_body_pair::<W>(src, dst, ta, la, tb, lb, body);
+                    y += 2;
+                }
+            }
+            while y < height {
+                let tiled_row = (base + row_off[y]) as usize;
+                let linear_row = z_lin + y * row_pitch;
+                copy_row_tail::<DETILE>(src, dst, tiled_row, linear_row, plan);
+                copy_body::<W, DETILE>(src, dst, tiled_row, linear_row, body);
+                y += 1;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_scanned<const DETILE: bool>(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        m: &Mip,
+        first: u32,
+        row_pitch: usize,
+        depth_pitch: usize,
+        n: usize,
+        bytes: usize,
+    ) {
+        let mut runs = Vec::new();
+        let mut first_linear = 0;
+        let mut first_tiled = self.column(m, 0) as usize;
+        for x in 1..m.width {
+            let offset = self.column(m, x) as usize;
+            let at = x as usize * n;
+            if offset != first_tiled + (at - first_linear) {
+                runs.push((first_tiled, first_linear, at - first_linear));
+                first_tiled = offset;
+                first_linear = at;
+            }
+        }
+        runs.push((first_tiled, first_linear, bytes - first_linear));
+        for z in 0..m.depth {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
             for y in 0..m.height {
+                let tiled_row = (base + self.row(m, y, inner)) as usize;
                 let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
-                if linear {
-                    let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
-                    copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
-                } else {
-                    let tiled_row = (base + self.row(m, y, inner)) as usize;
-                    match chunk_size {
-                        Some(8) if tiled_row.is_multiple_of(8) => {
-                            copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(16) if tiled_row.is_multiple_of(16) => {
-                            copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(32) if tiled_row.is_multiple_of(32) => {
-                            copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
-                    }
-                    copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
+                for &(tiled, linear, len) in &runs {
+                    copy_run::<DETILE>(src, dst, tiled_row + tiled, linear_row + linear, len);
                 }
             }
         }
-        Ok(())
+    }
+}
+
+struct RowRuns {
+    w: usize,
+    cols: Vec<usize>,
+    tail: Option<(usize, usize, usize)>,
+}
+
+impl RowRuns {
+    fn new(layout: &Layout, m: &Mip, n: usize) -> Option<RowRuns> {
+        let pat = &layout.pattern[0];
+        let bw = layout.block[0] as usize;
+        let mut k = 1usize;
+        while k < pat.len() && pat[k] == pat[k - 1] + n as u32 {
+            k += 1;
+        }
+        let uniform = k.is_power_of_two()
+            && pat.len() == bw
+            && bw.is_multiple_of(k)
+            && (1..pat.len()).all(|i| (pat[i] == pat[i - 1] + n as u32) == !i.is_multiple_of(k));
+        let w = k * n;
+        let shift = m.tail.map_or(0, |t| t.x as usize);
+        if !uniform || !matches!(w, 4 | 8 | 16 | 32) || !shift.is_multiple_of(k) {
+            return None;
+        }
+        let width = m.width as usize;
+        let tail_start = width - width % k;
+        let column = |x| layout.column(m, x as u32) as usize;
+        let cols = (0..tail_start).step_by(k).map(column).collect();
+        let tail = (tail_start < width)
+            .then(|| (column(tail_start), tail_start * n, (width - tail_start) * n));
+        Some(RowRuns { w, cols, tail })
     }
 }
 
@@ -777,32 +869,61 @@ fn copy_run<const DETILE: bool>(
     dst[to..][..len].copy_from_slice(&src[from..][..len]);
 }
 
-/// A row of equal runs is contiguous in linear memory. Treat it as a
-/// slice of arrays so only the tiled chunk needs a bounds check per copy.
-/// Use the byte ranges for irregular runs and the last run of each row.
-fn copy_runs<const N: usize, const DETILE: bool>(
+fn copy_row_tail<const DETILE: bool>(
     src: &[u8],
     dst: &mut [u8],
-    runs: &[(usize, usize, usize)],
     tiled_row: usize,
     linear_row: usize,
+    plan: &RowRuns,
 ) {
-    if N == 0 {
-        for &(tiled, linear, len) in runs {
-            copy_run::<DETILE>(src, dst, tiled_row + tiled, linear_row + linear, len);
-        }
-    } else if DETILE {
-        let tiled = src.as_chunks::<N>().0;
-        let linear = dst[linear_row..][..runs.len() * N].as_chunks_mut::<N>().0;
-        for (out, &(offset, ..)) in linear.iter_mut().zip(runs) {
-            *out = tiled[(tiled_row + offset) / N];
+    if let Some((off, lin, len)) = plan.tail {
+        copy_run::<DETILE>(src, dst, tiled_row + off, linear_row + lin, len);
+    }
+}
+
+fn copy_body<const W: usize, const DETILE: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    tiled_row: usize,
+    lin_base: usize,
+    cols: &[usize],
+) {
+    if DETILE {
+        let linear = &mut dst[lin_base..][..cols.len() * W];
+        let (chunks, _) = linear.as_chunks_mut::<W>();
+        let tiled = &src[tiled_row..];
+        for (out, &off) in chunks.iter_mut().zip(cols) {
+            out.copy_from_slice(&tiled[off..][..W]);
         }
     } else {
-        let tiled = dst.as_chunks_mut::<N>().0;
-        let linear = src[linear_row..][..runs.len() * N].as_chunks::<N>().0;
-        for (input, &(offset, ..)) in linear.iter().zip(runs) {
-            tiled[(tiled_row + offset) / N] = *input;
+        let linear = &src[lin_base..][..cols.len() * W];
+        let (chunks, _) = linear.as_chunks::<W>();
+        let tiled = &mut dst[tiled_row..];
+        for (input, &off) in chunks.iter().zip(cols) {
+            tiled[off..][..W].copy_from_slice(input);
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_body_pair<const W: usize>(
+    src: &[u8],
+    dst: &mut [u8],
+    ta: usize,
+    la: usize,
+    tb: usize,
+    lb: usize,
+    cols: &[usize],
+) {
+    let len = cols.len() * W;
+    let (da, db) = dst.split_at_mut(lb);
+    let (ca, _) = da[la..][..len].as_chunks_mut::<W>();
+    let (cb, _) = db[..len].as_chunks_mut::<W>();
+    let sa = &src[ta..];
+    let sb = &src[tb..];
+    for ((oa, ob), &off) in ca.iter_mut().zip(cb.iter_mut()).zip(cols) {
+        oa.copy_from_slice(&sa[off..][..W]);
+        ob.copy_from_slice(&sb[off..][..W]);
     }
 }
 

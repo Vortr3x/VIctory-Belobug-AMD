@@ -655,11 +655,12 @@ fn sweep() {
     crate::residency::refresh();
     let pressured = crate::residency::pressured();
     if pressured {
-        trim_spare_chunks();
+        trim_spare_chunks_to(if crate::residency::upload_refused() { 0 } else { WARM_SPARE });
         crate::list::trim_idle();
         crate::shadow::trim_pool();
     }
     if crate::residency::upload_refused() {
+        trim_spare_chunks_to(0);
         trim_buffer_pools();
     }
     let video = host().and_then(|h| h.video_memory());
@@ -1527,7 +1528,7 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
+    allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     /// With barriers held and joined (`rec`).
     pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
@@ -2230,7 +2231,53 @@ impl Drop for Scratch {
     }
 }
 
-const SCRATCH_CHUNK: u64 = 4 << 20;
+const SCRATCH_CHUNK: u64 = 1 << 20;
+
+/// Whether host command allocators are refreshed periodically to bound driver
+/// memory growth (`VICTORY_ALLOCATOR_TRIM=0` disables; interval via
+/// `VICTORY_ALLOCATOR_TRIM_S`, default 30 s).
+pub(crate) fn allocator_trim() -> Option<u64> {
+    static S: OnceLock<Option<u64>> = OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var_os("VICTORY_ALLOCATOR_TRIM").is_none_or(|v| v != "0").then(|| {
+            std::env::var("VICTORY_ALLOCATOR_TRIM_S")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(30u64)
+                .clamp(5, 3600)
+        })
+    })
+}
+
+pub(crate) static ALLOCATOR_TRIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64) -> bool {
+    let Some(secs) = allocator_trim() else {
+        return false;
+    };
+    let now = now_ms();
+    if now.saturating_sub(*made) < secs * 1000 {
+        return false;
+    }
+    let Some(host) = host() else {
+        return false;
+    };
+    // SAFETY: plain object creation.
+    let fresh: windows::core::Result<ID3D12CommandAllocator> =
+        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
+    match fresh {
+        Ok(fresh) => {
+            retire(std::mem::replace(allocator, fresh));
+            *made = now;
+            ALLOCATOR_TRIMS.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        Err(_) => {
+            *made = now;
+            false
+        }
+    }
+}
 /// A list's first chunk when the chunks are shared ([`scratch_pool`]): most
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
@@ -2350,16 +2397,23 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
-/// Lets go of the scratch chunks kept idle, when the system is short of
-/// memory (`VICTORY_RESIDENCY=1`, [`crate::residency::pressured`]).
-fn trim_spare_chunks() {
+/// Scratch chunks kept warm under normal host pressure (avoids per-second
+/// vkAllocateMemory storms on RADV when free RAM sits near the threshold).
+const WARM_SPARE: u64 = 32 << 20;
+
+/// Lets go of idle scratch chunks, oldest first, down to `keep` bytes.
+fn trim_spare_chunks_to(keep: u64) {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
+        let mut n = 0;
+        while n < spare.kept.len() && spare.bytes > keep {
+            spare.bytes -= spare.kept[n].1;
+            n += 1;
+        }
+        if n == 0 {
             return;
         }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+        spare.kept.drain(..n).collect()
     };
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
@@ -4253,7 +4307,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
-mod card_steps;
+pub(crate) mod card_steps;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 mod panel;
@@ -4419,11 +4473,34 @@ pub(crate) fn walls_trace() -> bool {
 /// ([`late`]) did not, at any stage: the flights' lists were settled
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
-fn read_backs(list: &HostList) {
+/// [`read_backs`] of a flight's lists, in order. For shader-written textures
+/// read back to CPU (`crate::texback`), only the last list's copy of each
+/// range lands (earlier ones would be overwritten immediately).
+fn read_backs_of<'a>(lists: impl Iterator<Item = &'a HostList>) {
+    let lists: Vec<&HostList> = lists.collect();
+    let deferred: Vec<_> = lists.iter().map(|l| l.deferred()).collect();
+    let mut last: std::collections::HashMap<(usize, usize), &crate::texback::Back> = std::collections::HashMap::new();
+    for d in &deferred {
+        for back in &d.texture_backs {
+            last.insert(back.range(), back);
+        }
+    }
+    for back in last.into_values() {
+        crate::texback::land(back);
+    }
+    drop(deferred);
+    for list in lists {
+        read_backs(list, false);
+    }
+}
+
+fn read_backs(list: &HostList, textures: bool) {
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
-    for back in &list.deferred().texture_backs {
-        crate::texback::land(back);
+    if textures {
+        for back in &list.deferred().texture_backs {
+            crate::texback::land(back);
+        }
     }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
@@ -4667,7 +4744,7 @@ impl Host {
                 );
             }
             Ok(HostList {
-                allocator,
+                allocator: Mutex::new((allocator, now_ms())),
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -5663,9 +5740,7 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
-                    for &i in &flight.order {
-                        read_backs(flight.lists[i].host());
-                    }
+                    read_backs_of(flight.order.iter().map(|&i| flight.lists[i].host()));
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
@@ -6136,9 +6211,7 @@ impl Host {
                 match item {
                     Late::Run(mut flight) => {
                         last = flight.number;
-                        for &i in &flight.order {
-                            read_backs(flight.lists[i].host());
-                        }
+                        read_backs_of(flight.order.iter().map(|&i| flight.lists[i].host()));
                         if let Some(card) = flight.card {
                             self.card_done(card);
                         }
@@ -6690,10 +6763,8 @@ impl Host {
             add(C::NothingBackUs, gpu.as_micros() as u64);
         }
         COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
+        read_backs_of(runs.iter().copied());
         for list in runs {
-            // Read backs first: a value written at the bottom of the pipe
-            // may be what tells the title that they are there.
-            read_backs(list);
             for &(at, what, bytes) in &list.deferred().writes {
                 what.write(at as *mut u8, bytes);
             }
@@ -7167,11 +7238,13 @@ impl HostList {
                 pool.push(prelude);
             }
         }
-        // SAFETY: the list is not executing.
+        let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        let (allocator, made) = &mut *allocator;
+        let fresh = allocator_refresh(allocator, made);
+        // SAFETY: the list is not executing; a fresh allocator is new and empty.
         let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
+            (if fresh { Ok(()) } else { allocator.Reset() })
+                .and_then(|()| self.list.Reset(&*allocator, None))
         };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));

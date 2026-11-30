@@ -24,7 +24,8 @@ targets **Grand Theft Auto VI (Xbox build 1.0.2.1)** on Linux through
 
 Further reading:
 
-- [docs/findings.md](docs/findings.md) — measurements and design decisions;
+- [AGENTS.md](AGENTS.md) — Linux/Wine/RADV invariants and engineering guide;
+- [docs/findings.md](docs/findings.md) — empirical measurements and dead-end ledger;
 - [docs/README-fxceless.md](docs/README-fxceless.md) — upstream description and full switch list;
 - [docs/architecture.md](docs/architecture.md) — how the layer is put together;
 - [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md) — ray tracing notes.
@@ -60,11 +61,12 @@ master (`71cae09`). This is a reference point, not a requirement.
 rustup target add x86_64-pc-windows-msvc
 cargo install cargo-xwin          # if not installed yet
 
-# release (for playing)
-cargo xwin build --release --target x86_64-pc-windows-msvc --locked -p victory
+# release (for playing; x86-64-v3 enables AVX2/BMI2/FMA codegen)
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo xwin build --release \
+  --target x86_64-pc-windows-msvc --locked -p victory
 
 # diag (DRED, drop reasons, detailed logs)
-cargo xwin build --profile diag --features diagnostics \
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo xwin build --profile diag --features diagnostics \
   --target x86_64-pc-windows-msvc --locked -p victory
 ```
 
@@ -135,10 +137,9 @@ minute or two while textures stream. That is expected.
 "$PROTON/files/bin/wine" ./target/x86_64-pc-windows-msvc/release/victory.exe warm --used
 ```
 
-Under Wine the D3D12 pipeline library is not kept (`CreatePipelineLibrary`
-fails), so between runs only vkd3d-proton's own cache (`vkd3d-proton.cache` in
-the working directory) holds compiled pipelines. Do not delete it without a
-reason.
+The D3D12 pipeline library (`CreatePipelineLibrary` initialized with `(null, 0)`)
+works under Wine / vkd3d-proton and reloads 2,600+ compiled PSOs directly from
+disk alongside `vkd3d-proton.cache`. Do not delete either cache without a reason.
 
 ---
 
@@ -186,9 +187,16 @@ compute-shader fix should work as well.
 | --- | :---: | --- |
 | `VICTORY_PORT_DESCRIPTORS` | `1` | Tracks dirty descriptor chunks directly (cuts descriptor sync from ~100 ms to ~6 ms); `=0` disables |
 | `VICTORY_PORT_JOURNAL` | `1` | Skips redundant page comparisons in write-watch refreshes; `=0` disables |
+| `VICTORY_PORT_GUARD` | `1` | Concurrent shared-lock guard `VirtualProtect` + `VICTORY_GUARD_HOT=500` + view-memory `GetWriteWatch` filter; `=0` disables |
 | `VICTORY_PORT_CONSTANTS` | `0` | Opt-in (`=1`); in-place 32-bit graphics memory misses title writes under Wine → black world |
-| `VICTORY_PORT_GUARD` | `0` | Opt-in (`=1`); concurrent guard `VirtualProtect` (view-memory `GetWriteWatch` calls are already skipped on Wine even with `=0`) |
-| `VICTORY_SYNC_FINE` | `0` | Opt-in (`=1`) |
+| `VICTORY_WC_NO_BACK` | `1` | Keeps write-combined card-buffer GPU writes on the GPU while preserving `pending` safety; `=0` disables |
+| `VICTORY_CARD_CPU_HEAP` | `1` | Keeps card-buffer CPU mirrors in plain host heap (`Box<[u8]>`) instead of Vulkan GTT BOs + O(dirty) `DIRTY_CARDED`; `=0` disables |
+| `VICTORY_CARD_BATCH` | `1` | Batches card-shadow GPU hash/compare dispatches (~100× fewer passes); `=0` disables |
+| `VICTORY_CLAMP_ENHANCED` | `1` | Scoped D3D12 Enhanced Barriers (`COMPUTE_SHADING -> EXECUTE_INDIRECT`) + `VICTORY_BATCH_EXACT/TRUST`, `VICTORY_CLAMP_FENCED`, `VICTORY_MESH_ONE_DIM=1` (fixes black terrain/beaches) |
+| `VICTORY_HOLES_ONCE` | `30` | Caches `VirtualQuery` uncommitted holes for 30 frames (plus cross-submission `PERSISTENT_MAPPED` cache); `=0` disables |
+| `VICTORY_FILE_CACHE` | `1` | Strips `FILE_FLAG_NO_BUFFERING` on read-only opens so Linux page cache buffers `.rpf` reads; `=0` disables |
+| `VICTORY_ALLOCATOR_TRIM` | `1` | Refreshes command allocators every 30 s (`VICTORY_ALLOCATOR_TRIM_S`) to bound driver memory growth; `=0` disables |
+| `VICTORY_NO_WATCHDOG` | `1` | Disables the title's 15 s internal hang watchdog during heavy world-load bursts (`=0` keeps it); `ASSERT_EXIT` (`0x4dcbc9d`) is always patched |
 | `VICTORY_LEVELS_ON_DEMAND` | `0` | Opt-in (`=1`); sparse/tiled mip streaming can cause missing surfaces or RADV GPUVM faults |
 
 ### Adaptive VRAM & streaming defaults
@@ -213,12 +221,21 @@ compute-shader fix should work as well.
 - **`VICTORY_AMBIENT=0.8`** under Wine (indirect-light stand-in so interiors
   and night scenes are not pitch black; `=0` disables).
 - **`VICTORY_PIPELINE_WAIT_MS=500`**, **`VICTORY_SCREEN_WAIT_MS=10000`**,
-  pipeline compiler worker stack `64 MiB`.
+  **`VICTORY_COMPUTE_WAIT_MS=10000`** (`VICTORY_COMPUTE_LATE_WAIT_MS=400`, protects
+  once-only face blend-shape compute shader `61e54e90adccaf6a`),
+  **`VICTORY_LIBRARY_STORE_LATER=1`**, pipeline compiler worker stack `64 MiB`.
+- **CPU / Memory / Audio polish:** `mimalloc` allocator (`VICTORY_ALLOCATOR=system`
+  opt-out), `SCRATCH_CHUNK=1 MiB` with warm pool retention, `VICTORY_BURY_ASIDE=1`,
+  `VICTORY_PRELUDE_POOL=1`, `VICTORY_CARD_WINDOW_IDLE_MS=30000`, `STALE_GONE`
+  5 s placed-texture cleanup, `VICTORY_DSTORAGE_PRIORITY=-1`, `VICTORY_MAP_SAME=1`,
+  AVX2 `merge_piece_avx2` + `stream_copy_avx2`, dual-row `RowRuns` CPU texture
+  detiling, placed-view canonicalization (`VICTORY_OWNERLESS_VIEWS`), Intel
+  Coffee Lake `clzero` VEH race/COW fixes, and wet DSP audio convolution
+  (`dsp_convolve.rs` for phone calls, radios, and reverb).
 - **Optional low-VRAM / stability switches:**
   - `VICTORY_TEXTURE_BUDGET_MB=<MiB>` — hard LRU budget for streamed textures;
   - `VICTORY_CARD_SPILL=1` — spills older GPU shadow buffers back to RAM when
-    VRAM is tight;
-  - `VICTORY_NO_WATCHDOG=1` — disables the title's internal watchdog timer.
+    VRAM is tight.
 
 Every default can be overridden with its `VICTORY_*` environment variable.
 
@@ -242,18 +259,22 @@ the GPU:
   nesting, dedicated `ww_ranges` + `ww_rwlock`, lock-decoupled `PAGEMAP_SCAN`
   fast path with `rgns[2048]`).
 
-Measured on the reference setup (RX 6600, i5-9600KF, Proton Experimental 11,
-native 1280×720 in the 3D world):
+Measured on the reference setup (RX 6600 8 GiB, i5-9600KF 6C/6T, 16 GiB RAM,
+Proton Experimental 11 + `proton-writewatch-fast`, native 1280×720 in 210 s warm
+`diag` runs; `release` builds run faster without diagnostic counters):
 
-| Metric | Stock Proton `ntdll.so` | VIctory view filter + `proton-writewatch-fast` |
-| --- | :---: | :---: |
-| `GetWriteWatch` (all threads / frame) | 130.2–186.7 ms | **2.0–2.8 ms** (~60–80×) |
-| Refused `GetWriteWatch` calls (view memory) | 341–352 / frame | **0 / frame** |
-| `GetWriteWatch` (submitting thread) | 28.3–55.8 ms | **3.6–3.7 ms** |
-| Descriptor sync (Port 2) | 11.5–20.1 ms | **~6.3 ms** |
-| Frame prep (`preparing per frame`) | 186–287 ms | **111–126 ms** |
-| **In-world FPS (native 720p)** | 3.3–5.1 fps | **7.0–7.8 fps** |
-| GPU / VRAM errors | 0 | **0** (`~5.2 / 6.5 GiB` VRAM) |
+| Metric | Stock Proton `ntdll.so` | Wave 1 (`foxhound` + `proton-writewatch-fast`) | Wave 2 (`victory-amd` + `Whiplash` + `x86-64-v3`) |
+| --- | :---: | :---: | :---: |
+| `GetWriteWatch` (all threads / frame) | 130.2–186.7 ms | 2.0–2.9 ms | **~3.0 ms** (0 refused) |
+| Card hash / compare dispatches | 1,353 / 58 | 14 / 5 | **14 / 5** |
+| Upload BOs created (210 s) | — | 8,435 (5,460 MB) | **1,864 (2,625 MB)** (**4.5× fewer**) |
+| Shared GPU memory (GTT) in use | — | 4,279 MB | **3,660 MB** (**−619 MB**) |
+| Live host textures VRAM | — | 3,507 MB | **3,012 MB** (**−495 MB**) |
+| Descriptor views table | — | 20 MB | **10 MB** (**2× smaller**) |
+| Opening 3D scene (`700–980` draws) | — | 3.6 fps median (`175–721 ms`) | **8.7 fps median** (`106–146 ms`, **2.4×**) |
+| **Overall 3D mean / median / peak (`diag`)** | 3.3–5.1 fps | 4.39 / 4.40 / 7.4 fps | **5.60 / 5.80 / 9.4 fps** |
+| Pipeline library loaded from disk | 0 | 2,669+ | **2,669+** |
+| Crashes / GPU errors | 0 | 0 | **0** |
 
 Menus and loading screens are frame-capped and run smoothly; in-world speed is
 now primarily limited by remaining guard `VirtualProtect` calls and CPU shadow
@@ -271,8 +292,6 @@ copies.
   vkd3d-proton master (see [vkd3d-proton](#vkd3d-proton)).
 - **Textures** stream over the first 1–3 minutes; surfaces may stay dark or
   missing until the initial queue drains.
-- **Pipelines** are not cached through D3D12 `CreatePipelineLibrary` under Wine
-  (only `vkd3d-proton.cache` persists across runs).
 - Distant objects and foliage can flicker; some UI text can be blurry.
 
 ---
@@ -346,5 +365,16 @@ This fork builds on the work of:
 - **Belobug/VIctory-Belobug-AMD** — ambient light, pipeline workers;
 - **camqu9/Victory-Belobug-Micro** — inspiration for adaptive mip capping, LRU
   texture budget, card buffer spill, and watchdog toggle;
+- **readmet3xt-lab/foxhound** — vkd3d-proton `CreatePipelineLibrary(null, 0)`
+  fix, batched card hashing, `mimalloc`, `BURY_ASIDE`, `PRELUDE_POOL`,
+  parallel AVX2 upload packing, `ROOM_REAL`, `WC_NO_BACK`;
+- **eikkapine/victory-amd** — indirect-clamp enhanced barriers & batch
+  exact/trust/fenced, `SCRATCH_CHUNK=1 MiB`, zero-GTT `CardCpu::Cpu`,
+  `DIRTY_CARDED`, `PERSISTENT_MAPPED` + `LevelIndex`, `HOLES_ONCE`,
+  `merge_piece_avx2`, `canonical_placed`, `Pipeline::cached_host`,
+  `VICTORY_MESH_ONE_DIM`, `VICTORY_FILE_CACHE`, `ASSERT_EXIT`, `dsp_convolve`;
+- **Whiplash** — `VICTORY_WC_NO_BACK` pending safety (`FIX-05`), Intel
+  `clzero` VEH race/COW fixes, `VICTORY_ALLOCATOR_TRIM`, dual-row `RowRuns`
+  CPU texture detiling, `VICTORY_DSTORAGE_PRIORITY`, and agent/findings discipline;
 - **FQY55kai/ZJOU-VICTORY**, **myokex/victory-amd**, **Geckomacabre**,
   **cxy0072019-sketch**, and others — see git history.

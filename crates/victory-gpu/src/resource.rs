@@ -2272,6 +2272,16 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// it; a thread that asked for it and has not yet recorded its use (which
 /// makes the list or the slot hold it) is protected by that idle time alone.
 /// Every caller uses it at once, within the title's call.
+/// Idle time before evicting placed textures whose title memory is no longer
+/// committed (reclaims hundreds of MiB of VRAM/RAM without hurting active draws).
+#[cfg(windows)]
+const STALE_MS: u64 = 5_000;
+/// Bounded `VirtualQuery` checks per 1-second sweep (kept modest on Wine).
+#[cfg(windows)]
+const STALE_CHECKS: usize = 256;
+#[cfg(windows)]
+pub(crate) static STALE_GONE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
@@ -2355,6 +2365,7 @@ pub(crate) fn let_go_idle() {
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
+    let mut stale_checks = 0usize;
     let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
@@ -2369,13 +2380,26 @@ pub(crate) fn let_go_idle() {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        if used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
+            continue;
+        }
+        let stale = idle_ms > STALE_MS
+            && stale_checks < STALE_CHECKS
+            && r.host.placed.load(Relaxed)
+            && crate::host::long_ago(used, STALE_MS, IDLE_FRAMES)
+            && !crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+            && {
+                stale_checks += 1;
+                !crate::texture::committed(r.data().cast_const(), 1)
+            };
+        let idle_here = if stale { STALE_MS } else { idle_ms };
+        if !crate::host::long_ago(used, idle_here, IDLE_FRAMES) {
             continue;
         }
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                crate::host::long_ago(r.host.used.load(Relaxed), idle_here, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
@@ -2384,12 +2408,17 @@ pub(crate) fn let_go_idle() {
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                r.host.used.store(0, Relaxed);
                 made.take()
             } else {
                 None
             }
         };
         if let Some((host, _)) = gone {
+            if stale {
+                STALE_GONE[0].fetch_add(1, Relaxed);
+                STALE_GONE[1].fetch_add(host.bytes, Relaxed);
+            }
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);

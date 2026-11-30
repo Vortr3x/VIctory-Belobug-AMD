@@ -309,8 +309,12 @@ fn readable(va: usize, bytes: usize) -> bool {
     found && m.State == MEM_COMMIT && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && m.BaseAddress as usize + m.RegionSize >= va + bytes
 }
 
-fn writable(va: usize, bytes: usize) -> bool {
-    writable_to(va, va + bytes) == Some(va + bytes)
+/// Bytes one of our rewrites leaves at an instruction's start.
+fn rewritten(code: &[u8]) -> bool {
+    matches!(
+        code,
+        [0xe9, ..] | [0x0f, 0x1f, 0x00, ..] | [0xf3, 0x90, 0x90, ..] | [0x90, ..]
+    )
 }
 
 /// Where the committed, writable memory that `va` lies in ends, at most `end`; None if `va`
@@ -378,7 +382,10 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     };
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    let Some((what, len)) = decode::decode(code) else { return 0 };
+    let Some((what, len)) = decode::decode(code) else {
+        // Another thread rewrote this instruction after this one faulted on it.
+        return if rewritten(code) { CONTINUE_EXECUTION } else { 0 };
+    };
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut seen) = SEEN.lock()
         && !seen.contains(&std::mem::discriminant(&what))
@@ -425,21 +432,20 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             // with an address-size prefix (0x67) the line is at EAX, zero-extended
             let a32 = code[..len - 3].contains(&0x67);
             let line = (if a32 { ctx.Rax & 0xFFFF_FFFF } else { ctx.Rax } as usize) & !63;
-            if !writable(line, 64) {
-                return 0; // the real instruction faults there too
-            }
-            // SAFETY: the 64-byte line is committed and writable.
+            // Not asked first: on a copy-on-write page the store succeeds, and on a
+            // GPU write-watch page or unmapped address it raises the real access fault.
+            // SAFETY: a line the title asked to zero.
             unsafe { std::ptr::write_bytes(line as *mut u8, 0, 64) };
         }
         ConsoleOnly::ClzeroLoop { end_reg } => {
             // the whole `clzero; add rax,40h; cmp rax,end; jb` loop at once
             // (and not again: the next time it is plain stores)
-            if len == 12
+            let patched = len == 12
                 && patches_clzero()
                 // SAFETY: the title's code, where the loop's first instruction just faulted.
-                && unsafe { patch_clzero(rip, &code[..12]) }
-            {
-                #[cfg(feature = "diagnostics")]
+                && unsafe { patch_clzero(rip, &code[..12]) };
+            #[cfg(feature = "diagnostics")]
+            if patched {
                 sites::patched();
             }
             let regs: [u64; 16] = [
@@ -466,9 +472,20 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
                 unsafe { std::ptr::write_bytes(at as *mut u8, 0, to - at) };
                 at = to;
             }
-            let done = (at - first) / 64;
+            let mut done = (at - first) / 64;
             if done == 0 {
-                return 0;
+                if patched {
+                    // Rip is unchanged and now holds the jump: the stub's plain stores
+                    // run and fault as the title's own stores would (the watch opens
+                    // its blocks, COW pages materialize).
+                    return CONTINUE_EXECUTION;
+                }
+                // Not known plainly writable (e.g. prefixed loop or patching off):
+                // zero the first line anyway so COW succeeds and write-watch faults
+                // into its handler instead of dying as an illegal instruction.
+                // SAFETY: a line the title asked to zero.
+                unsafe { std::ptr::write_bytes(first as *mut u8, 0, 64) };
+                done = 1;
             }
             ZEROED.fetch_add((done * 64) as u64, Relaxed);
             ctx.Rax = ctx.Rax.wrapping_add((done * 64) as u64);

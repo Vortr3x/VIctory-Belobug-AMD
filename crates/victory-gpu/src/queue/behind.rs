@@ -45,7 +45,7 @@
 //! line.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -135,6 +135,8 @@ struct State<W> {
     /// what is behind a wait may have been written only before the wait was
     /// met, not before it was put in the line.
     floors: Vec<(usize, u64)>,
+    /// Threads currently waiting on `moved`.
+    waiters: usize,
 }
 
 impl<W> State<W> {
@@ -157,6 +159,8 @@ pub(super) struct Lane<W: Work> {
     work: Condvar,
     /// Something was done, or a look at the line ended.
     moved: Condvar,
+    dirty: AtomicBool,
+    sleeping: AtomicBool,
 }
 
 impl<W: Work> Lane<W> {
@@ -171,9 +175,12 @@ impl<W: Work> Lane<W> {
                 presents: 0,
                 runs: 0,
                 floors: Vec::new(),
+                waiters: 0,
             }),
             work: Condvar::new(),
             moved: Condvar::new(),
+            dirty: AtomicBool::new(false),
+            sleeping: AtomicBool::new(false),
         }
     }
 
@@ -219,13 +226,16 @@ impl<W: Work> Lane<W> {
 
     /// Has the line looked at: something an entry stands at may have moved.
     pub(super) fn wake(&self) {
-        let mut state = self.lock();
-        if state.items.is_empty() {
-            return;
+        self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+        if self.sleeping.load(std::sync::atomic::Ordering::SeqCst) {
+            let mut state = self.lock();
+            if state.items.is_empty() {
+                return;
+            }
+            state.asked += 1;
+            drop(state);
+            self.work.notify_one();
         }
-        state.asked += 1;
-        drop(state);
-        self.work.notify_one();
     }
 
     /// Waits until everything in the line that is free to run has been done
@@ -241,26 +251,38 @@ impl<W: Work> Lane<W> {
         state.asked += 1;
         let ticket = state.asked;
         self.work.notify_one();
+        state.waiters += 1;
         while state.served < ticket {
             state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
         }
+        state.waiters -= 1;
     }
 
     /// Waits until at most `most` presents are in the line.
     pub(super) fn wait_presents(&self, most: usize) {
         let mut state = self.lock();
+        if state.presents <= most {
+            return;
+        }
+        state.waiters += 1;
         while state.presents > most {
             state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
         }
+        state.waiters -= 1;
     }
 
     /// Waits until at most `most` submissions are in the line, or what is
     /// left of it stands at something.
     pub(super) fn wait_runs(&self, most: usize) {
         let mut state = self.lock();
+        if !(state.runs > most && state.served < state.asked) {
+            return;
+        }
+        state.waiters += 1;
         while state.runs > most && state.served < state.asked {
             state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
         }
+        state.waiters -= 1;
     }
 
     /// Looks at the line for as long as the process runs.
@@ -269,14 +291,22 @@ impl<W: Work> Lane<W> {
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
+                    if self.dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    self.sleeping.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if self.dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        self.sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
+                        break;
+                    }
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                        self.sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
                     } else {
-                        // It stands at something the CPU may write without
-                        // a call of ours.
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
+                        self.sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
                         if out.timed_out() {
                             break;
                         }
@@ -285,10 +315,14 @@ impl<W: Work> Lane<W> {
                 (state.asked, state.next)
             };
             self.look(limit);
-            let mut state = self.lock();
-            state.served = state.served.max(asked);
-            drop(state);
-            self.moved.notify_all();
+            let notify = {
+                let mut state = self.lock();
+                state.served = state.served.max(asked);
+                state.waiters > 0
+            };
+            if notify {
+                self.moved.notify_all();
+            }
         }
     }
 

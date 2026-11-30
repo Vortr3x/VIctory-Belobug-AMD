@@ -1740,11 +1740,35 @@ impl Op {
     }
 }
 
+/// Whether [`change`] passes over pages already mapped to the exact same
+/// section and page index (`VICTORY_MAP_SAME=0`: remap them anyway).
+fn map_same_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MAP_SAME").is_none_or(|v| v != "0"))
+}
+
+/// Pages passed over by [`change`] since the start ([`map_same_skip`]).
+pub(crate) static MAP_SAME: AtomicU64 = AtomicU64::new(0);
+
 /// Does `ops`, each of another page, side by side: first what is noted of
 /// the pages goes, then the system calls, then what is there now is noted.
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    if map_same_skip() {
+        let before = ops.len();
+        ops.retain(|op| {
+            let Some(want) = &op.slice else { return true };
+            !matches!(
+                physical.views.get(&op.at),
+                Some((PAGE, have)) if Arc::ptr_eq(&have.section, &want.section) && have.index == want.index
+            )
+        });
+        MAP_SAME.fetch_add((before - ops.len()) as u64, Ordering::Relaxed);
+        if ops.is_empty() {
+            return true;
+        }
+    }
     let mut slice_counts: HashMap<(usize, usize), usize> = HashMap::new();
     for op in &ops {
         if let Some(slice) = &op.slice {

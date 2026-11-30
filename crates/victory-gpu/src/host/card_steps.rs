@@ -349,11 +349,15 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             _ => {}
         }
     }
+    Ok(dependency_levels(does, &order))
+}
+
+fn pairwise_levels(does: &[Does], order: &[usize]) -> Vec<(usize, u32)> {
     let mut out: Vec<(usize, u32)> = Vec::with_capacity(order.len());
     // The copies among them, which alone put others behind them or have to
     // stand behind others.
     let mut copies: Vec<usize> = Vec::new();
-    for &i in &order {
+    for &i in order {
         let Some((r, w)) = reads_writes(&does[i]) else {
             continue;
         };
@@ -377,7 +381,99 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         }
         out.push((i, level));
     }
-    Ok(out)
+    out
+}
+
+/// A range maximum index for O(N log N) dependency level assignment.
+struct LevelIndex {
+    size: usize,
+    max: Vec<u32>,
+    tag: Vec<u32>,
+}
+
+impl LevelIndex {
+    fn new(cells: usize) -> Self {
+        let size = cells.max(1).next_power_of_two();
+        Self { size, max: vec![0; 2 * size], tag: vec![0; 2 * size] }
+    }
+
+    fn raise(&mut self, from: usize, to: usize, value: u32) {
+        self.raise_at(1, 0, self.size, from, to, value);
+    }
+
+    fn raise_at(&mut self, node: usize, lo: usize, hi: usize, from: usize, to: usize, value: u32) {
+        if to <= lo || hi <= from {
+            return;
+        }
+        self.max[node] = self.max[node].max(value);
+        if from <= lo && hi <= to {
+            self.tag[node] = self.tag[node].max(value);
+            return;
+        }
+        let mid = (lo + hi) / 2;
+        self.raise_at(node * 2, lo, mid, from, to, value);
+        self.raise_at(node * 2 + 1, mid, hi, from, to, value);
+    }
+
+    fn query(&self, from: usize, to: usize) -> u32 {
+        self.query_at(1, 0, self.size, from, to)
+    }
+
+    fn query_at(&self, node: usize, lo: usize, hi: usize, from: usize, to: usize) -> u32 {
+        if to <= lo || hi <= from {
+            return 0;
+        }
+        if from <= lo && hi <= to {
+            return self.max[node];
+        }
+        let mid = (lo + hi) / 2;
+        self.tag[node]
+            .max(self.query_at(node * 2, lo, mid, from, to))
+            .max(self.query_at(node * 2 + 1, mid, hi, from, to))
+    }
+}
+
+fn indexed_levels(does: &[Does], order: &[usize]) -> Option<Vec<(usize, u32)>> {
+    let mut ends = Vec::with_capacity(order.len() * 4);
+    for &i in order {
+        let (r, w) = reads_writes(&does[i])?;
+        if r.0 >= r.1 || (w != (0, 0) && w.0 >= w.1) {
+            return None;
+        }
+        ends.extend([r.0, r.1]);
+        if w.0 < w.1 {
+            ends.extend([w.0, w.1]);
+        }
+    }
+    ends.sort_unstable();
+    ends.dedup();
+    let index = |a: usize| ends.binary_search(&a).expect("collected endpoint");
+    let mut reads = LevelIndex::new(ends.len().saturating_sub(1));
+    let mut writes = LevelIndex::new(ends.len().saturating_sub(1));
+    let mut out = Vec::with_capacity(order.len());
+    for &i in order {
+        let (r, w) = reads_writes(&does[i])?;
+        let (a, b) = (index(r.0), index(r.1));
+        let mut level = writes.query(a, b);
+        if w.0 < w.1 {
+            let (c, d) = (index(w.0), index(w.1));
+            level = level.max(writes.query(c, d)).max(reads.query(c, d));
+            writes.raise(c, d, level + 1);
+        }
+        reads.raise(a, b, level + 1);
+        out.push((i, level));
+    }
+    Some(out)
+}
+
+fn dependency_levels(does: &[Does], order: &[usize]) -> Vec<(usize, u32)> {
+    let copies = order.iter().filter(|&&i| matches!(does[i], Does::Copy { len, .. } if len > 0)).count();
+    if order.len().saturating_mul(copies) >= 262_144
+        && let Some(levels) = indexed_levels(does, order)
+    {
+        return levels;
+    }
+    pairwise_levels(does, order)
 }
 
 /// Whether a refresh of `does` brings a host copy other than `shadow` up to
@@ -484,21 +580,183 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     (place(reader)? >= cut).then_some(cut)
 }
 
-/// Whether every page of `[from, to)` can be read (through the kernel:
-/// asking Windows walks the page tables, milliseconds in the title's heap).
-/// `known`: pages that could be, of the same submission: its fills' places
-/// lie eight to a page, and each was read whole to find out.
-fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
-    const PAGE: usize = 4096;
-    (from / PAGE..to.div_ceil(PAGE)).all(|page| {
-        known.contains_key(&page) || {
-            let there = read_into((page * PAGE).max(from) as *const u8, &mut [0]);
-            if there {
-                known.insert(page, ());
-            }
-            there
+/// Cross-submission cache of verified readable memory regions and pages, using
+/// a single `VirtualQuery` to verify whole committed spans instead of repeating
+/// kernel/Wine `VirtualQuery` walks every submission. Range-granularly
+/// invalidated by [`invalidate_mapped_range`] whenever title memory is
+/// unmapped, freed, or remapped.
+#[derive(Default)]
+struct MappedCache {
+    regions: Vec<(usize, usize)>,
+    pages: HashMap<usize, ()>,
+}
+
+impl MappedCache {
+    #[inline]
+    fn find_end(&self, addr: usize) -> Option<usize> {
+        let idx = self.regions.partition_point(|&(lo, _)| lo <= addr);
+        if idx == 0 {
+            return None;
         }
-    })
+        let (_, hi) = self.regions[idx - 1];
+        (addr < hi).then_some(hi)
+    }
+
+    #[inline]
+    fn covers(&self, from: usize, to: usize) -> bool {
+        self.find_end(from).is_some_and(|hi| to <= hi)
+    }
+
+    fn insert_region(&mut self, lo: usize, hi: usize) {
+        if lo >= hi {
+            return;
+        }
+        const MAX_REGIONS: usize = 512;
+        if self.regions.len() >= MAX_REGIONS {
+            self.regions.clear();
+        }
+        let mut idx = self.regions.partition_point(|&(r_lo, _)| r_lo < lo);
+        let mut new_lo = lo;
+        let mut new_hi = hi;
+        if idx > 0 && self.regions[idx - 1].1 >= new_lo {
+            idx -= 1;
+            new_lo = new_lo.min(self.regions[idx].0);
+            new_hi = new_hi.max(self.regions[idx].1);
+        }
+        let mut end = idx;
+        while end < self.regions.len() && self.regions[end].0 <= new_hi {
+            new_hi = new_hi.max(self.regions[end].1);
+            end += 1;
+        }
+        self.regions.splice(idx..end, std::iter::once((new_lo, new_hi)));
+    }
+
+    fn invalidate_range(&mut self, at: usize, len: usize) {
+        if len == 0 {
+            if at == 0 {
+                self.regions.clear();
+                self.pages.clear();
+                return;
+            }
+            let idx = self.regions.partition_point(|&(lo, _)| lo <= at);
+            if idx > 0 && self.regions[idx - 1].1 > at {
+                self.regions.remove(idx - 1);
+            }
+            self.pages.clear();
+            return;
+        }
+        let u_lo = at;
+        let u_hi = at.saturating_add(len);
+        if !self.regions.is_empty() {
+            let mut idx = self.regions.partition_point(|&(lo, _)| lo < u_lo);
+            if idx > 0 && self.regions[idx - 1].1 > u_lo {
+                idx -= 1;
+            }
+            let mut end = idx;
+            while end < self.regions.len() && self.regions[end].0 < u_hi {
+                end += 1;
+            }
+            if idx < end {
+                let first_lo = self.regions[idx].0;
+                let last_hi = self.regions[end - 1].1;
+                let mut replacement = [None, None];
+                let mut n = 0;
+                if first_lo < u_lo {
+                    replacement[n] = Some((first_lo, u_lo));
+                    n += 1;
+                }
+                if last_hi > u_hi {
+                    replacement[n] = Some((u_hi, last_hi));
+                    n += 1;
+                }
+                self.regions.splice(idx..end, replacement[..n].iter().flatten().copied());
+            }
+        }
+        if !self.pages.is_empty() {
+            let first_p = u_lo / 4096;
+            let last_p = u_hi.div_ceil(4096);
+            self.pages.retain(|&p, _| p < first_p || p >= last_p);
+        }
+    }
+}
+
+static MAPPED_HAS_DATA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static PERSISTENT_MAPPED: Mutex<MappedCache> = Mutex::new(MappedCache {
+    regions: Vec::new(),
+    pages: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+});
+
+/// Evicts `[at, at + len)` (or the allocation containing `at` when `len == 0`)
+/// from the cross-submission `VirtualQuery` readable-span cache.
+pub(crate) fn invalidate_mapped_range(at: usize, len: usize) {
+    if !MAPPED_HAS_DATA.load(Ordering::Acquire) {
+        return;
+    }
+    let mut cache = PERSISTENT_MAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    cache.invalidate_range(at, len);
+    if cache.regions.is_empty() && cache.pages.is_empty() {
+        MAPPED_HAS_DATA.store(false, Ordering::Release);
+    }
+}
+
+/// Whether every page of `[from, to)` can be read.
+fn mapped(from: usize, to: usize, cache: &mut MappedCache) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+        VirtualQuery,
+    };
+    const PAGE: usize = 4096;
+    const READABLE: u32 = PAGE_READONLY
+        | PAGE_READWRITE
+        | PAGE_WRITECOPY
+        | PAGE_EXECUTE_READ
+        | PAGE_EXECUTE_READWRITE
+        | PAGE_EXECUTE_WRITECOPY;
+    if cache.covers(from, to) {
+        return true;
+    }
+    let mut cur = from;
+    while cur < to {
+        if let Some(hi) = cache.find_end(cur) {
+            cur = hi;
+            continue;
+        }
+        // SAFETY: plain data filled in by VirtualQuery.
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid out pointer of exact size.
+        let ok = unsafe {
+            VirtualQuery(
+                cur as *const core::ffi::c_void,
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        } != 0;
+        if ok && mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_GUARD) == 0 && (mbi.Protect & READABLE) != 0 {
+            let r_lo = mbi.BaseAddress as usize;
+            let r_hi = r_lo.saturating_add(mbi.RegionSize);
+            if r_hi > cur {
+                cache.insert_region(r_lo, r_hi);
+                MAPPED_HAS_DATA.store(true, Ordering::Release);
+                cur = r_hi;
+                continue;
+            }
+        }
+        let page = cur / PAGE;
+        if !cache.pages.contains_key(&page) {
+            if !read_into(cur as *const u8, &mut [0]) {
+                return false;
+            }
+            if cache.pages.len() >= 4096 {
+                cache.pages.clear();
+            }
+            cache.pages.insert(page, ());
+            MAPPED_HAS_DATA.store(true, Ordering::Release);
+        }
+        cur = (page + 1) * PAGE;
+    }
+    true
 }
 
 /// A table by addresses and numbers of ours.
@@ -709,7 +967,7 @@ impl Host {
         // Some 2,800 fills a frame, of a few hundred places: what holds each
         // is looked for once, as long as no copy is added to the writers.
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
-        let mut room = HashMap::default();
+        let mut room = PERSISTENT_MAPPED.lock().unwrap_or_else(|e| e.into_inner());
         let mut end = 0u64;
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {

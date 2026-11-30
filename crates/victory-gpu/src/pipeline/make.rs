@@ -43,6 +43,10 @@ pub(crate) struct Pending {
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    /// A compute pipeline (never graphics): once-only compute passes such as
+    /// the character head blend-shape map (`61e54e90adccaf6a`) permanently lose
+    /// their output for the session if dropped on first bind.
+    compute: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -61,6 +65,7 @@ impl Pending {
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
         Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
+            compute: graphics.is_none() && !shaders.is_empty(),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -93,9 +98,12 @@ impl Pending {
             };
             let _ = self.made.set(made);
         }
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if WAITERS.load(Ordering::Relaxed) > 0 {
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+        }
     }
 }
 
@@ -319,7 +327,7 @@ fn lost(slot: usize) {
     if p.was_slow.swap(false, Ordering::Relaxed) {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         queue.slow_now = queue.slow_now.saturating_sub(1);
-        AVAILABLE.notify_all();
+        AVAILABLE_ANY.notify_one();
     }
     {
         let (lock, done) = &DONE;
@@ -365,6 +373,9 @@ pub(crate) fn hashes(p: &Pending) -> String {
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+/// Number of threads currently waiting in [`wait`]; avoids taking `DONE`'s
+/// mutex when early-started pipelines finish with nobody waiting.
+static WAITERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
@@ -389,9 +400,37 @@ fn screen_budget() -> Duration {
     })
 }
 
-/// Whether passes over the screen go before the others.
+/// As [`screen_budget`], for compute pipelines (`VICTORY_COMPUTE_WAIT_MS`,
+/// 10 s; 0: like regular graphics). Prevents once-only compute passes such as
+/// the character head blend-shape map (`61e54e90adccaf6a`) from being dropped
+/// when graphics pipelines exhaust the shared frame budget on the first world
+/// frame.
+fn compute_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_COMPUTE_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000);
+        Duration::from_millis(millis)
+    })
+}
+
+/// Per-frame compute wait cap once world startup has completed
+/// (`VICTORY_COMPUTE_LATE_WAIT_MS`, default 400 ms; 0 = use full `compute_budget`).
+/// Startup frames (`frame < 180`) and the head blend-shape shader
+/// (`61e54e90adccaf6a`) always keep the full `VICTORY_COMPUTE_WAIT_MS` budget.
+fn compute_late_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_COMPUTE_LATE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(400);
+        Duration::from_millis(millis)
+    })
+}
+
+/// Whether passes over the screen or compute pipelines go before the others.
 fn screens_first() -> bool {
-    !screen_budget().is_zero()
+    !screen_budget().is_zero() || !compute_budget().is_zero()
 }
 
 /// Pipelines queued and not made yet.
@@ -402,11 +441,17 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
-/// The host pipeline if it is made (or is made within the frame's budget);
+/// Resolution state of a pending host pipeline, so callers can populate a
+/// lock-free positive or negative cache once resolved.
+pub(crate) enum ReadyState<'a> {
+    Ready(&'a HostPipeline),
+    Failed,
+    Pending,
+}
+
+/// The host pipeline state if it is made (or is made within the frame's budget);
 /// queues it on first use.
-pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    // A still-pending pipeline was requested by the title too. Prewarm it
-    // on the next launch, even if this run never got to use it.
+pub(crate) fn ready_state(p: &Arc<Pending>) -> ReadyState<'_> {
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
     }
@@ -414,7 +459,21 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
     }
-    p.made.get()?.as_ref()
+    match p.made.get() {
+        Some(Some(hp)) => ReadyState::Ready(hp),
+        Some(None) => ReadyState::Failed,
+        None => ReadyState::Pending,
+    }
+}
+
+/// The host pipeline if it is made (or is made within the frame's budget);
+/// queues it on first use.
+#[cfg(test)]
+pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    match ready_state(p) {
+        ReadyState::Ready(hp) => Some(hp),
+        ReadyState::Failed | ReadyState::Pending => None,
+    }
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -448,16 +507,37 @@ fn shared_budget() -> bool {
 
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
-    let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    let compute = p.compute && !compute_budget().is_zero();
+    let screen = !compute && p.screen && !screen_budget().is_zero();
+    let critical_compute = compute
+        && (frame < 180
+            || p.shaders
+                .iter()
+                .any(|s| s.hash == "61e54e90adccaf6a"));
+    let (bucket, budget, shared) = if compute {
+        let b = if critical_compute {
+            compute_budget()
+        } else {
+            let late = compute_late_budget();
+            if late.is_zero() {
+                compute_budget()
+            } else {
+                compute_budget().min(late)
+            }
+        };
+        (2usize, b, !critical_compute && shared_budget())
+    } else if screen {
+        (1usize, screen_budget(), shared_budget())
+    } else {
+        (0usize, wait_budget(), shared_budget())
+    };
     if budget.is_zero() {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now); of the passes over the screen too.
-    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
-    let spent_of = &SPENT[usize::from(screen)];
-    let shared = shared_budget();
+    // taken by a thread waiting now): 0 graphics, 1 screen passes, 2 compute.
+    static SPENT: [Mutex<(u64, Duration)>; 3] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 3];
+    let spent_of = &SPENT[bucket];
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
         if spent.0 != frame {
@@ -475,6 +555,7 @@ fn wait(p: &Pending, frame: u64) {
     let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");
     let started = Instant::now();
     let (lock, done) = &DONE;
+    WAITERS.fetch_add(1, Ordering::SeqCst);
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
         let rest = left.saturating_sub(started.elapsed());
@@ -484,6 +565,7 @@ fn wait(p: &Pending, frame: u64) {
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
+    WAITERS.fetch_sub(1, Ordering::AcqRel);
     let waited = started.elapsed().min(left);
     waiting.end();
     if screen && waited > Duration::from_millis(500) {
@@ -492,6 +574,13 @@ fn wait(p: &Pending, frame: u64) {
             made = p.made.get().is_some(),
             shaders = ?p.shaders,
             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
+        );
+    } else if compute && waited > Duration::from_millis(50) {
+        tracing::info!(
+            ms = waited.as_millis() as u64,
+            made = p.made.get().is_some(),
+            shaders = ?p.shaders,
+            "a compute dispatch waited for its host pipeline (VICTORY_COMPUTE_WAIT_MS=0: off)"
         );
     }
     {
@@ -537,8 +626,11 @@ fn slow_limit() -> usize {
 }
 
 struct Queue {
-    /// Requested passes over the screen: before all others, and the only ones
-    /// [`SCREEN_WORKERS`] take.
+    /// Requested compute pipelines: highest priority so compute dispatches
+    /// never stall behind graphics screen passes or early prewarm work.
+    compute: VecDeque<Arc<Pending>>,
+    /// Requested passes over the screen: before regular graphics, and taken by
+    /// [`SCREEN_WORKERS`] alongside [`Queue::compute`].
     screen: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
     /// Those of the early ones known to take long, and how many of them are
@@ -551,6 +643,7 @@ struct Queue {
 impl Queue {
     const fn new() -> Self {
         Self {
+            compute: VecDeque::new(),
             screen: VecDeque::new(),
             early: VecDeque::new(),
             slow: VecDeque::new(),
@@ -571,7 +664,9 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED && p.screen && screens_first() {
+        if priority == REQUESTED && p.compute && !compute_budget().is_zero() {
+            self.compute.push_back(p.clone());
+        } else if priority == REQUESTED && p.screen && !screen_budget().is_zero() {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
@@ -588,7 +683,7 @@ impl Queue {
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
-        let mut p = self.screen.pop_front();
+        let mut p = self.compute.pop_front().or_else(|| self.screen.pop_front());
         if p.is_none() && !screens_only {
             p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
@@ -606,7 +701,11 @@ impl Queue {
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
-static AVAILABLE: Condvar = Condvar::new();
+/// Separate condvars for general workers vs screen/compute-only workers so
+/// pushing a regular graphics pipeline never spuriously wakes `screens_only`
+/// workers, and each push wakes only one worker instead of a thundering herd.
+static AVAILABLE_ANY: Condvar = Condvar::new();
+static AVAILABLE_SCREEN: Condvar = Condvar::new();
 
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
@@ -620,27 +719,34 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         return;
     }
+    let is_screen = priority == REQUESTED
+        && ((p.screen && !screen_budget().is_zero()) || (p.compute && !compute_budget().is_zero()));
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
-        // (One woken could be a worker that takes passes over the screen
-        // alone: it would leave the pipeline to nobody.)
-        AVAILABLE.notify_all();
+        if is_screen {
+            AVAILABLE_SCREEN.notify_one();
+            AVAILABLE_ANY.notify_one();
+        } else {
+            AVAILABLE_ANY.notify_one();
+        }
     }
 }
 
-/// Workers that make passes over the screen alone, besides the others.
+/// Workers that make requested compute and screen passes alone, besides the
+/// others.
 const SCREEN_WORKERS: usize = 2;
 
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let cond = if screens_only { &AVAILABLE_SCREEN } else { &AVAILABLE_ANY };
     loop {
         if let Some(p) = queue.pop(screens_only, slow_limit()) {
             return p;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        queue = cond.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -712,7 +818,7 @@ fn spawn_worker(screens_only: bool) -> bool {
                 if p.was_slow.load(Ordering::Relaxed) {
                     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                     queue.slow_now -= 1;
-                    AVAILABLE.notify_all();
+                    AVAILABLE_ANY.notify_one();
                 }
                 if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                     drained();
