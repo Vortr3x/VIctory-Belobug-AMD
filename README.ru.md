@@ -103,7 +103,49 @@ test_titles = []
 
 ---
 
-## Запуск
+## Быстрый старт: Linux GUI-лаунчер
+
+Самый простой способ настроить и запустить **VIctory-Linux** — встроенный
+графический лаунчер на Qt6 (`PySide6`), который также работает в CLI-режиме:
+
+```bash
+# Открыть графический лаунчер (интерфейс RU / EN)
+./victory-launcher
+
+# Или использовать команды CLI:
+./victory-launcher --install-proton   # Установить изолированный Proton-VIctory-WriteWatch (с proton-writewatch-fast)
+./victory-launcher --install-desktop  # Добавить ярлык VIctory-Linux Launcher в меню приложений
+./victory-launcher --check            # Показать найденный CPU/GPU/монитор, статус Proton и пути
+./victory-launcher --shaders          # Заранее перевести все шейдеры
+./victory-launcher --warm             # Прогреть кэш пайплайнов (PSO)
+./victory-launcher --launch           # Запустить игру сразу с активным профилем
+```
+
+Что лаунчер делает автоматически:
+
+- **Изолированный кастомный Proton (`Proton-VIctory-WriteWatch`):** клонирует
+  Steam Proton через btrfs/XFS reflink в
+  `~/.local/share/Steam/compatibilitytools.d/Proton-VIctory-WriteWatch` (не
+  трогая стоковый `Proton - Experimental`), ставит или собирает патченный
+  [`proton-writewatch-fast`](https://github.com/Vortr3x/proton-writewatch-fast)
+  `ntdll.so`, проверяет его символы и подтягивает `vkd3d-proton` + `dxgi.dll`
+  в Wine-префикс.
+- **Автоопределение:** сам находит CPU/GPU/VRAM, разрешение и герцовку
+  монитора, `ntsync`, `gamescope`/`mangohud`/`gamemode`, `victory.exe`, дамп
+  игры (`game_scarlett_master.exe`), а также папки кэша и сохранений — вручную
+  править `victory.toml` не требуется.
+- **Профили, разрешение и апскейлинг:** готовые пресеты (`8 GiB Balanced`,
+  `8 GiB Max FPS`, `12+ GiB High`, `Series S Compat`, `Diagnostics`), профиль
+  консоли (`series-x` / `series-s`), выходное разрешение, внутренний масштаб
+  рендера, FidelityFX / `VICTORY_FSR_4K` и **Gamescope** FSR/NIS с резкостью,
+  VRR и лимитом FPS.
+- **Переменные окружения и телеметрия:** переключатели всех волн оптимизаций
+  (Wave 1–3), таблица произвольных переменных `KEY=VALUE`, предпросмотр/копия
+  команды запуска и живой лог с разбором FPS / времени кадра / числа draw calls.
+
+---
+
+## Ручной запуск
 
 ```bash
 export PROTON="$HOME/.local/share/Steam/steamapps/common/Proton - Experimental"
@@ -196,6 +238,14 @@ cp build/libs/d3d12/d3d12.dll build/libs/d3d12core/d3d12core.dll \
 | `VICTORY_HOLES_ONCE` | `30` | Кэширует незакомиченные дыры `VirtualQuery` на 30 кадров (+ кросс-сабмишен кэш `PERSISTENT_MAPPED`); `=0` выключает |
 | `VICTORY_FILE_CACHE` | `1` | Снимает `FILE_FLAG_NO_BUFFERING` на read-only открытиях, чтобы Linux page cache буферизовал чтение `.rpf`; `=0` выключает |
 | `VICTORY_ALLOCATOR_TRIM` | `1` | Пересоздаёт command allocator'ы раз в 30 с (`VICTORY_ALLOCATOR_TRIM_S`), ограничивая рост памяти драйвера; `=0` выключает |
+| `VICTORY_FETCH_GUARD` | `1` | Синхронизирует relay-выборки copy-очереди с активными записями direct-очереди, предотвращая TDR на RDNA 2; `=0` выключает |
+| `VICTORY_FRONT_FAST` | `1` | Параллельное обновление CPU front-буферов по схеме longest-first + block-claim через пул воркеров; `=0` выключает |
+| `VICTORY_GPU_READONLY_SPLIT` | `auto` | Выносит консольные GPU-RO диапазоны (`0x8404` и др.) из `pending`; по умолчанию `1` только при `VICTORY_SEND_CHANGED=1` (`0`/`1` задают явно) |
+| `VICTORY_BVH_SIZE_COPY` | `1` | Быстрое GPU-копирование размера BVH после сборки без простоя на CPU-readback; `=0` выключает |
+| `VICTORY_EARLY_DEPTH` | `1` | Включает аппаратный Early-Z / Hi-Z (`ForceEarlyDepthStencil`) в транслированных PS (v3), когда это разрешают `DB_SHADER_CONTROL` и выходы; `=0` выключает |
+| `VICTORY_LINK_MESH` | `1` | Гибридная обрезка каналов Mesh+PS (`KeptOutputs`), чтобы тяжёлые 32 KiB mesh-шейдеры укладывались в лимит payload D3D12; `=0` выключает |
+| `VICTORY_SCALAR_SPLITS` | `1` | Поканальный скалярный сплит в трансляторе v3 (вместе с пакетом RDNA2 `v_med3`/`v_cube*`/`v_bfm_b32`/`ftz` и оптимизациями бит-кода); `=0` выключает |
+| `VICTORY_WATER_TILE_SLOTS` | `1` | Безопасная трансляция индексации тайлов воды для Wave32/RDNA2 GPU; `=0` выключает |
 | `VICTORY_NO_WATCHDOG` | `1` | Отключает 15-секундный watchdog игры при тяжёлом входе в 3D-мир (`=0` возвращает); `ASSERT_EXIT` (`0x4dcbc9d`) патчится всегда |
 | `VICTORY_LEVELS_ON_DEMAND` | `0` | Opt-in (`=1`); sparse/tiled стриминг мипов может давать пропавшие поверхности или GPUVM-фолты на RADV |
 
@@ -268,18 +318,19 @@ Proton Experimental 11 + `proton-writewatch-fast`, нативные 1280×720 в
 210-секундных прогонах на тёплом кэше в `diag`-сборке; `release`-сборка
 работает быстрее без диагностических счётчиков):
 
-| Метрика | Стоковый Proton `ntdll.so` | Волна 1 (`foxhound` + `proton-writewatch-fast`) | Волна 2 (`victory-amd` + `Whiplash` + `x86-64-v3`) |
-| --- | :---: | :---: | :---: |
-| `GetWriteWatch` (все потоки / кадр) | 130.2–186.7 мс | 2.0–2.9 мс | **~3.0 мс** (0 отклонённых) |
-| Проходы хэширования / сравнения card | 1 353 / 58 | 14 / 5 | **14 / 5** |
-| Создано upload BO за 210 с | — | 8 435 (5 460 MB) | **1 864 (2 625 MB)** (**в 4.5× меньше**) |
-| Занято Shared GPU памяти (GTT) | — | 4 279 MB | **3 660 MB** (**−619 MB**) |
-| Живые хост-текстуры (VRAM) | — | 3 507 MB | **3 012 MB** (**−495 MB**) |
-| Таблица уникальных дескрипторов | — | 20 MB | **10 MB** (**в 2× меньше**) |
-| Открывающая 3D-сцена (`700–980` draws) | — | медиана 3.6 fps (`175–721 мс`) | **медиана 8.7 fps** (`106–146 мс`, **2.4×**) |
-| **Средний / медианный / пик 3D FPS (`diag`)** | 3.3–5.1 fps | 4.39 / 4.40 / 7.4 fps | **5.60 / 5.80 / 9.4 fps** |
-| Загружено PSO из pipeline library | 0 | 2 669+ | **2 669+** |
-| Краши / ошибки GPU | 0 | 0 | **0** |
+| Метрика | Стоковый Proton `ntdll.so` | Волна 1 (`foxhound` + `proton-writewatch-fast`) | Волна 2 (`victory-amd` + `Whiplash` + `x86-64-v3`) | Волна 3A/3B (`fetchguard` + `front_fast` + транслятор v3) |
+| --- | :---: | :---: | :---: | :---: |
+| `GetWriteWatch` (все потоки / кадр) | 130.2–186.7 мс | 2.0–2.9 мс | ~3.0 мс (0 отклонённых) | **~3.0 мс** (0 отклонённых) |
+| Проходы хэширования / сравнения card | 1 353 / 58 | 14 / 5 | 14 / 5 | **14 / 5** |
+| Создано upload BO за 210 с | — | 8 435 (5 460 MB) | 1 864 (2 625 MB) | **1 864** (в 4.5× меньше Волны 1) |
+| Занято Shared GPU памяти (GTT) | — | 4 279 MB | 3 660 MB (−619 MB) | **3 660 MB** |
+| Живые хост-текстуры (VRAM) | — | 3 507 MB | 3 012 MB (−495 MB) | **3 012 MB** (учтён `resting_bytes`) |
+| Таблица уникальных дескрипторов | — | 20 MB | 10 MB (в 2× меньше) | **10 MB** |
+| `Copies prep` на тяжёлом 3D-кадре | — | — | ~230–310 MB | **178–255 MB (`39.6–76.9 мс`)** |
+| **Пик / тяжёлая 3D-сцена (`diag`)** | 3.3–5.1 fps | 7.4 fps пик | 9.4 fps пик (5.80 медиана) | **11.0 fps пик (`91.3 мс`)** (Волна 3A); **6.5 fps** при 2 660 draws (Волна 3B v3) |
+| Транслятор шейдеров и GPU VALU-тесты | v2 | v2 | v2 | **v3 (`Early-Z`, линк 32 KiB Mesh+PS, 34/34 VALU-теста на RX 6600)** |
+| Кэш шейдеров / PSO на диске | 0 | 2 669+ | 2 669+ | **2 938 трансляций v3 (`host-pipelines.bin` 912 КБ)** |
+| Краши / ошибки GPU / отклонённые PSO | 0 | 0 | 0 | **0 / 0 / 0** |
 
 Меню и экраны загрузки ограничены по FPS и работают плавно; скорость в 3D-мире
 после патча в основном упирается в оставшиеся вызовы `VirtualProtect` и
@@ -379,9 +430,13 @@ GPL-3.0-or-later, см. [LICENSE](LICENSE). Единственное исклю�
   `SCRATCH_CHUNK=1 MiB`, zero-GTT `CardCpu::Cpu`, `DIRTY_CARDED`,
   `PERSISTENT_MAPPED` + `LevelIndex`, `HOLES_ONCE`, `merge_piece_avx2`,
   `canonical_placed`, `Pipeline::cached_host`, `VICTORY_MESH_ONE_DIM`,
-  `VICTORY_FILE_CACHE`, `ASSERT_EXIT`, `dsp_convolve`;
+  `VICTORY_FILE_CACHE`, `ASSERT_EXIT`, `dsp_convolve`, `VICTORY_FETCH_GUARD`,
+  фильтр aliasing-барьеров `pool::pooled()`, readback океана `SW_64KB_R_X`,
+  `VICTORY_LINK_MESH` (`KeptOutputs`) и пакет RDNA2 VALU/scalar/opt транслятора v3;
 - **Whiplash** — фикс трекинга `pending` для `VICTORY_WC_NO_BACK` (`FIX-05`),
   фиксы VEH `clzero` под Intel, `VICTORY_ALLOCATOR_TRIM`, двухстрочный
-  CPU-детайлинг `RowRuns`, `VICTORY_DSTORAGE_PRIORITY`, правила `AGENTS.md`/`findings.md`;
+  CPU-детайлинг `RowRuns`, `VICTORY_DSTORAGE_PRIORITY`, `VICTORY_FRONT_FAST`,
+  `VICTORY_GPU_READONLY_SPLIT`, `VICTORY_EARLY_DEPTH` (аппаратный Early-Z) и
+  дисциплина `AGENTS.md`/`findings.md`;
 - **FQY55kai/ZJOU-VICTORY**, **myokex/victory-amd**, **Geckomacabre**,
   **cxy0072019-sketch** и другие — см. историю коммитов.

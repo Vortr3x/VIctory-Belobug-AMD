@@ -56,15 +56,17 @@ cargo xwin test --no-run --target x86_64-pc-windows-msvc --locked -p victory-gpu
 
 | Area | Path | Notes |
 |---|---|---|
-| Submit loop, flights, scratch pools, allocators | `crates/victory-gpu/src/host.rs` | `SCRATCH_CHUNK=1 MiB`, `read_backs_of`, `VICTORY_ALLOCATOR_TRIM`, `VICTORY_CARD_BATCH`, `VICTORY_BURY_ASIDE`, `VICTORY_PRELUDE_POOL` |
-| Cross-submission `VirtualQuery` cache & card steps | `crates/victory-gpu/src/host/card_steps.rs` | `PERSISTENT_MAPPED`, O(N log N) `LevelIndex` |
-| Write-watch, page guards, hole cache | `crates/victory-gpu/src/watch.rs` | `VICTORY_PORT_GUARD`, `VICTORY_HOLES_ONCE=30`, Wine view-memory filter |
-| Buffer shadows, zero-GTT mirrors, AVX2 merge | `crates/victory-gpu/src/shadow.rs` | `CardCpu::Cpu`, `DIRTY_CARDED`, `merge_piece_avx2`, `VICTORY_WC_NO_BACK`, `VICTORY_CARD_WINDOW_IDLE_MS` |
+| Submit loop, flights, scratch pools, allocators | `crates/victory-gpu/src/host.rs`, `host/fetchguard.rs`, `host/fast.rs` | `SCRATCH_CHUNK=1 MiB`, `VICTORY_FETCH_GUARD`, `VICTORY_FRONT_FAST`, `VICTORY_ALLOCATOR_TRIM`, `VICTORY_CARD_BATCH`, `VICTORY_BURY_ASIDE`, `VICTORY_PRELUDE_POOL` |
+| Cross-submission `VirtualQuery` cache & card steps | `crates/victory-gpu/src/host/card_steps.rs`, `gpu_ro.rs` | `PERSISTENT_MAPPED`, O(N log N) `LevelIndex`, `VICTORY_GPU_READONLY_SPLIT` (gated on `VICTORY_SEND_CHANGED=1`) |
+| Write-watch, page guards, hole cache | `crates/victory-gpu/src/watch.rs` | `VICTORY_PORT_GUARD`, `VICTORY_HOLES_ONCE=30`, zero-alloc `open_faulted()`, Wine view-memory filter |
+| Buffer shadows, zero-GTT mirrors, AVX2 merge | `crates/victory-gpu/src/shadow.rs` | `CardCpu::Cpu`, `DIRTY_CARDED`, `merge_piece_avx2`, `VICTORY_WC_NO_BACK`, `VICTORY_CARD_WINDOW_IDLE_MS`, `VICTORY_BVH_SIZE_COPY` |
 | Indirect argument clamp & enhanced barriers | `crates/victory-gpu/src/indirect.rs`, `indirect/batch.rs` | `VICTORY_MESH_ONE_DIM=1`, `VICTORY_CLAMP_ENHANCED=1`, Wine `rootstring::make` |
-| Draw recording & root-binding cache | `crates/victory-gpu/src/draw.rs` | `VICTORY_BATCH_EXACT/TRUST`, `VICTORY_CLAMP_FENCED`, `root_val_hit`/`root_consts_hit` |
+| Draw recording & root-binding cache | `crates/victory-gpu/src/draw.rs` | `VICTORY_BATCH_EXACT/TRUST`, `VICTORY_CLAMP_FENCED`, `root_val_hit`/`root_consts_hit`, `AddressHash` |
 | Descriptor heaps & placed view canonicalization | `crates/victory-gpu/src/descriptor.rs`, `descriptor/host.rs` | `canonical_placed`, `VICTORY_OWNERLESS_VIEWS`, `VICTORY_PORT_DESCRIPTORS`, `VICTORY_PORT_JOURNAL` |
-| Pipeline workers, library cache, PSO cache | `crates/victory-gpu/src/pipeline.rs`, `pipeline/make.rs`, `pipeline/library.rs` | `Pipeline::cached_host`, `VICTORY_COMPUTE_WAIT_MS`, `VICTORY_LIBRARY_STORE_LATER`, vkd3d-proton `(null, 0)` fix |
-| Texture residency & stale eviction | `crates/victory-gpu/src/resource.rs`, `pool.rs` | `VICTORY_ROOM_REAL`, `STALE_GONE`, `take_best_fit` |
-| CPU texture detiling | `crates/victory-formats/src/texture.rs` | `RowRuns`, dual-row `copy_body_pair` |
+| Pipeline workers, library cache, PSO cache | `crates/victory-gpu/src/pipeline.rs`, `pipeline/make.rs`, `pipeline/library.rs`, `shader_cache.rs` | `Pipeline::cached_host`, `VICTORY_LINK_MESH`, `VICTORY_COMPUTE_WAIT_MS`, `VICTORY_LIBRARY_STORE_LATER`, `every_translator_switch_is_keyed`, vkd3d-proton `(null, 0)` fix |
+| Shader translator (v3) & bitcode optimizer | `crates/victory-shader/src/emit/{lower,shader,container,water_tile_slots}.rs`, `emit/bitcode/opt.rs` | `TRANSLATOR_VERSION=3`, `VICTORY_EARLY_DEPTH`, `KeptOutputs` 32 KiB Mesh+PS pruning, `VICTORY_SCALAR_SPLITS`, `VICTORY_WATER_TILE_SLOTS`, RDNA2 VALU/opt pack |
+| Texture residency & stale eviction | `crates/victory-gpu/src/resource.rs`, `pool.rs` | `VICTORY_ROOM_REAL`, `pool::pooled()`, `resting_bytes`, `STALE_GONE`, `take_best_fit` |
+| CPU texture detiling & ocean readback | `crates/victory-formats/src/texture.rs` | `RowRuns`, dual-row `copy_body_pair`, `RenderPipeConfig` (`SW_64KB_R_X`) |
 | Loader patches & `clzero` emulation | `crates/victory-loader/src/console_insn.rs`, `resolution.rs` | Coffee Lake `clzero` race/COW fixes, `ASSERT_EXIT`, `VICTORY_NO_WATCHDOG` |
 | HLE memory, files, DirectStorage, DSP audio | `crates/victory-hle/src/modules/{xmem,files,dstorage,dsp,dsp_convolve}.rs` | `VICTORY_MAP_SAME`, `VICTORY_FILE_CACHE`, `VICTORY_DSTORAGE_PRIORITY`, wet convolution audio |
+| Linux GUI/CLI Launcher & Custom Proton installer | `victory-launcher`, `launcher/{config,proton_installer,runner,ui,__main__}.py` | PySide6 Qt6 GUI + CLI, auto-installs `Proton-VIctory-WriteWatch` (`proton-writewatch-fast`), Gamescope FSR/NIS, profiles & env manager |

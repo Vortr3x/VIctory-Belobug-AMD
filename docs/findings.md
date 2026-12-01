@@ -36,6 +36,10 @@ A living record of optimizations, crashes, and dead ends verified directly on Li
 - **What happened:** On 16 GiB RAM hosts where free RAM sits near the pressure watermark, freeing every idle scratch chunk every second triggers ~330/s `vkAllocateMemory` / `CreateCommittedResource` storms on RADV.
 - **Resolution:** Retain a warm floor (`WARM_SPARE = 32 MiB`) under normal host pressure, wiping to 0 only when allocations actually fail (`upload_refused()`).
 
+### 9. Enabling `VICTORY_GPU_READONLY_SPLIT=1` without `VICTORY_SEND_CHANGED=1`
+- **What happened:** Tracking the 27 MiB GPU-read-only constant/descriptor ring (`0x8404` etc.) outside `pending` slashed `card_steps` fills 18.5× (`745 → 40`) and `under flights` 2× (`8.9 → 4.5 ms`), **but** when `VICTORY_SEND_CHANGED=0` (default on Wine), `Shadow::take()` → `self.copy()` fell back to copying and uploading +50–80 MB/frame of full 64 KiB pages (+25–40 ms/frame net regression).
+- **Resolution:** Default `VICTORY_GPU_READONLY_SPLIT` to enabled **only** when `VICTORY_SEND_CHANGED=1` (or explicitly forced with `VICTORY_GPU_READONLY_SPLIT=1`).
+
 ## Major Verified Wins (Linux / Wine / Proton / RX 6600 8 GiB)
 - **Proton `ntdll.so` 3-level `NtGetWriteWatch` patch ([`proton-writewatch-fast`](https://github.com/Vortr3x/proton-writewatch-fast)):** Eliminates O(35,000 VMAs) process-wide linear scan & global mutex contention in Wine `GetWriteWatch`.
 - **Wave 1 (`274f13c`, ported from `foxhound`):** `CreatePipelineLibrary` Wine fix (2,675 PSOs loaded), `CARD_BATCH` (`1,353 → 13–14` hash dispatches), `mimalloc`, `BURY_ASIDE`, `PRELUDE_POOL`, `pack_copy_tasks` + AVX2 `stream_copy_avx2`, `ROOM_REAL`, `WC_NO_BACK` → entry frame `1,482 ms (0.7 fps) → 302.6 ms (3.3 fps)` and sustained heavy 3D cutscene `250–282 ms (3.5–4.0 fps) → 134.9–136.9 ms (7.3–7.4 fps)`.
@@ -46,118 +50,9 @@ A living record of optimizations, crashes, and dead ends verified directly on Li
     - Mean 3D FPS (`draws >= 50`): `4.39 → 5.60 fps` (**+28%**); median 3D FPS: `4.40 → 5.80 fps` (**+32%**); peak 3D FPS: `7.4 → 9.4 fps` (**+27%**); opening 3D scene (`700–980` draws): median `3.6 → 8.7 fps` (**2.4× faster**).
     - Upload BOs created: `8,435 (5,460 MB) → 1,864 (2,625 MB)` (**4.5× fewer Vulkan BOs**).
     - Shared GTT in use: `4,279 → 3,660 MB` (**-619 MB**); live host textures VRAM: `3,507 → 3,012 MB` (**-495 MB**); descriptor views table: `20 → 10 MB`.
-
----
-
-# What was learned on the RX 7900 XTX (2026-11-23 to 2026-11-25)
-
-One PC: i9-12900K (8 fast cores, 8 slow ones, 24 threads), 64 GB, Radeon RX 7900 XTX
-24 GB, Windows 11, 1440p, Series X profile. Figures are of diagnostics builds with a
-screenshot a second. Scenes are not the same from run to run, so read differences
-under about 5 % as nothing. What a switch does is in the comment where it is read.
-
-## Where a frame goes
-
-Median of whole runs, same part of the prologue: 280 ms, then 124, 103, 75, now 46-65.
-On the water (first boat mission) 46-53 ms.
-
-The title needs 33 ms. Of a 55 ms frame on the water:
-
-- **The thread that prepares submissions: 48 ms.** It is the wall. Steps of the lists
-  18 (refreshes of host copies 10), steps done on the card 7, waiting for descriptor
-  records 6, asking the write watch 5, copies in the card's memory 4, the title's bytes
-  under shader writes 4.
-- **The card: about 41 ms busy**, the next wall.
-- **List calls: 36,000 a frame, 230 ms of work** spread over eight threads. In a street
-  chase 67,000 calls and 430 ms.
-- Descriptor records copied as plain bytes: 400,000 slots looked at, 40,000 mirrored a
-  frame, most of them empty.
-- Landing what shaders wrote: 16 MB a frame put as dwords, on a thread of its own.
-
-## The one idea behind most of it
-
-On the console the CPU and the graphics processor share memory. Here they do not, so
-everything one writes and the other reads must be noticed and moved. Every large cost
-is one of four: **noticing** writes of the title (write watch, guards), **noticing**
-writes of shaders (hashes on the card, compares on the CPU), **moving** them, and
-**waiting** until an order is safe. Gains came from making each of them narrower
-(dwords, not pages), wider (threads, AVX2) or later (on the card, behind the frame),
-in that order of size:
-
-| What | Frame before | after |
-|---|---|---|
-| Descriptor records of draws' tables left to the draws | 280 ms | about 124 |
-| Our hash passes over card copies, 64 threads a piece | card 79 ms | 66 |
-| Preparing on a thread of its own, refreshes and records spread | 103 | 75 |
-| List calls written down and translated by eight threads (`VICTORY_THIN`) | 75 | 68 |
-| Submissions joined, card steps, textures sent ahead | 68 | about 63 |
-| Title bytes under shader writes compared with AVX2 on six threads | 14 ms of it | 4-7 |
-| Stores into guarded memory looked at first, fewer guards reset | 69 ms of threads' time | about 6 |
-
-(Each figure is from the run in which it was measured; they overlap and do not add up.)
-
-## Faults found, and what they were
-
-- **Boats sank, the sea plane went under.** The ocean's height and displacement maps are
-  textures that compute passes write and the title's physics sample on the CPU. They were
-  never brought back to title memory. Fixed by Geckomacabre's read-back as merged in
-  fxceless/victory-fork f5c03f3b; on by default here (`VICTORY_TEXTURE_BACK=0`: off).
-  With it the boat stays up through a whole run; without it sank in every one.
-- **A device loss about every 16 minutes**: a page fault inside a texture made in the same
-  tenth of a second. A slot showed it before its upload had run.
-  `VICTORY_SHOW_AFTER=1`; none in the sessions since (likely fixed, not proven).
-- **A rare lost write** (6 of 200 runs of a stress test): a view was mapped between our
-  look at its guards and our lock, and views were opened one after another. None in 603
-  runs after.
-- **Blocky patches**: indirect dispatches cut at 65,535 groups.
-- **Square holes and dashed edges in shadows**: pixel shaders that read their quad's
-  neighbours with wave reads; on AMD helper lanes take no part in them.
-- **Cube reflections too blurred, wrong materials**: DXIL's `Log` is base 2, and
-  normalized buffer codes were one step off.
-- **Every ray missed**: the dispatch flag that says counts are threads, not groups.
-
-## Measured and not worth it
-
-- Unordered early pipelines for everything (AMD's compiler crashed).
-- Series S profile, smaller textures, a second drawing queue, `ASYNC_SUBMIT` off.
-- Mapping pages on sixteen threads: no more pages mapped, frames longer.
-- Scalar buffer loads four dwords a call (`VICTORY_SHADER_OPT=127`): no gain on this card.
-- Wave sizes, fused multiply-adds, fast reciprocals, raw picked buffers, leaving out
-  barriers: nothing to 0.1 ms each. Exact RDNA float rules (`VICTORY_RDNA_FLOAT`): 0.8 ms.
-- Running the console's shader code natively on the card: the Windows driver takes no raw
-  code, the two generations differ, and a Vulkan host layer ends at the same compiler. What
-  is left to gain from shader code was guessed at under 1 ms.
-- An on-screen panel of numbers (`VICTORY_PANEL`): it helps finding where a frame goes but
-  costs some, so it is off and F3 shows it.
-
-## What is next
-
-1. The preparing thread: split what one submission does over two threads in a row; ask
-   for the next submission while this one is sent; view the card's own buffers where fills
-   copy them now.
-2. The card: small buffers' copies in its own memory (`VICTORY_CARD_BUFFERS_MIN_KB=64`,
-   after fxceless c36971b2, wins over `VICTORY_CARD_BUFFERS_MIN_MB`; not measured here
-   yet), and the passes that run for nothing
-   without rays.
-3. Stalls: 270-660 s of a session were full of frames over 200 ms, almost all while new
-   pipelines were made. `victory warm`, and a quarter of the workers for the slow ones.
-4. Outdoor flicker: suspected to be one bad indirect record that uses up its list's
-   budget, so that every later draw of it is empty. The log's frame line counts them;
-   `VICTORY_INDIRECT_REST=0` is the experiment.
-5. Memory, 40-46 GB private: lists' allocators 9 GB, windows 7, uploads 4
-   (`VICTORY_MEMORY_MAP=1` lists it).
-
-## The other repositories, compared
-
-Read up to 2026-11-25: Marvisak/VIctory, fxceless/victory-fork, DexNom/VIctory,
-Belobug/VIctory-Belobug-AMD, FQY55kai/ZJOU-VICTORY. What was taken is in the history,
-each commit naming its source. In short:
-
-- Marvisak's commits hardly apply any more; nearly all of what they fix is here, often
-  another way. Taken: nearest normalized codes, d16 views, shader model flags.
-- fxceless: the base. Newest taken: texture read-back, small buffers on the card, hashes
-  over a buffer's own bytes.
-- DexNom: thread counts of ray dispatches, cube gradients, joined sparse ranges.
-- Belobug: pipeline workers for screen passes, the ambient stand-in's idea, pipeline and
-  constant buffer bookkeeping (romainhedouin).
-- ZJOU: render targets not set again; some shader corrections are being looked at.
+- **Wave 3A (`d31397b`, runtime-only, ported from `victory-amd` + `Whiplash`):**
+  - `VICTORY_FETCH_GUARD=1` (`host/fetchguard.rs` — cross-queue copy/direct relay fence preventing RDNA 2 TDRs when `VICTORY_RELAY_COPY=1`; caught ~1.7–2.0 live races/frame), `pool::pooled()` aliasing barrier guard + `resting_bytes` subtracted from `texture_room()`, `VICTORY_FRONT_FAST=1` (`host/fast.rs` — longest-first block-claimed parallel front refresh), `VICTORY_GPU_READONLY_SPLIT` (`gpu_ro.rs`, auto-enabled only with `VICTORY_SEND_CHANGED=1`), zero-alloc VEH `open_faulted()`, hoisted `Instant::now()` in `Guards::opened()`, `AddressHash` in `draw.rs`, ocean height-map `SW_64KB_R_X` readback tiling (`RenderPipeConfig`), `VICTORY_BVH_SIZE_COPY=1`.
+  - **Measured (`diag_wave3a_ro0.log`, RX 6600 8 GiB, 0 crashes, 0 GPU errors):** `Copies prep` dropped to `178–255 MB` (`39.6–76.9 ms`); **peak 3D FPS reached `11.0 fps` (`91.3 ms/frame`)** (+17% over Wave 2's `9.4 fps`).
+- **Wave 3B (`29cfa45`, shader translator v3, ported from `victory-amd` + `Whiplash`):**
+  - `TRANSLATOR_VERSION = 3`, `VICTORY_EARLY_DEPTH=1` (Hardware Early-Z / Hi-Z `ForceEarlyDepthStencil` with full `DB_SHADER_CONTROL` / `SV_Coverage` / `SV_Depth*` / `SV_StencilRef` guard), `VICTORY_LINK_MESH=1` (hybrid 32 KiB Mesh+PS output channel pruning via `KeptOutputs`, inspecting already-translated `ps_dxil` directly — verified live on `mesh=72da0ba1efaec1e0 pixel=52f3df4aa5649b6a bytes=28672`), RDNA2 VALU/scalar/bitcode opt pack (`ftz`, `v_med3`, `v_cube*`, `v_mul_legacy_f32`, `s_min`/`s_max`, `v_readlane`/`v_writelane`, `v_bfm_b32`, `VICTORY_SCALAR_SPLITS`, `VICTORY_WATER_TILE_SLOTS`, 10 LLVM bitcode optimization passes), and `every_translator_switch_is_keyed` cache-key guardrail in `shader_cache.rs`.
+  - **Verified:** `219/219` `victory-shader` tests, `4/4` `shader_cache` tests, **`34/34` live RX 6600 + Mesa RADV + vkd3d-proton `emit::valu_tests`** (bit-exact GPU execution), and 210s warm-cache `diag_wave3b_final.log` (`0` crashes, `0` GPU errors, `0` refused pipelines, `host-pipelines.bin` 912 KB / 2,938 v3 translations, heavy 2,660-draw city at `6.5 fps` / `153.9 ms`, median `5.75 fps` / `173.2 ms`, peak `7.8 fps` / `128.7 ms` while draining final background v3 PSO compiles).

@@ -104,7 +104,49 @@ paths work where the layer reads them itself. Pass the config path via
 
 ---
 
-## Running
+## Quick start: Linux GUI Launcher
+
+The easiest way to configure and run **VIctory-Linux** is the bundled Qt6
+(`PySide6`) launcher, which also provides a full CLI mode:
+
+```bash
+# Open the graphical launcher (RU / EN UI)
+./victory-launcher
+
+# Or use CLI shortcuts:
+./victory-launcher --install-proton   # Install isolated Proton-VIctory-WriteWatch (with proton-writewatch-fast)
+./victory-launcher --install-desktop  # Add VIctory-Linux Launcher to your desktop application menu
+./victory-launcher --check            # Show detected CPU/GPU/display, Proton status, and paths
+./victory-launcher --shaders          # Pre-translate all shaders ahead of time
+./victory-launcher --warm             # Warm up the host PSO cache
+./victory-launcher --launch           # Launch directly with the active profile
+```
+
+What the launcher handles automatically:
+
+- **Isolated Custom Proton (`Proton-VIctory-WriteWatch`):** clones your Steam
+  Proton via btrfs/XFS reflink into
+  `~/.local/share/Steam/compatibilitytools.d/Proton-VIctory-WriteWatch` (leaving
+  stock `Proton - Experimental` untouched), installs/builds the patched
+  [`proton-writewatch-fast`](https://github.com/Vortr3x/proton-writewatch-fast)
+  `ntdll.so`, verifies its symbols, and deploys `vkd3d-proton` + `dxgi.dll`
+  into the Wine prefix.
+- **Auto-detection:** finds CPU/GPU/VRAM, monitor resolution & refresh rate,
+  `ntsync`, `gamescope`/`mangohud`/`gamemode`, `victory.exe`, the game dump
+  (`game_scarlett_master.exe`), and existing cache/save folders — no manual
+  `victory.toml` editing required.
+- **Profiles, resolution & upscaling:** built-in presets (`8 GiB Balanced`,
+  `8 GiB Max FPS`, `12+ GiB High`, `Series S Compat`, `Diagnostics`), console
+  profile (`series-x` / `series-s`), output resolution, internal render scale,
+  FidelityFX / `VICTORY_FSR_4K`, and **Gamescope** FSR/NIS upscaling with
+  sharpness, VRR, and FPS limit.
+- **Environment & telemetry:** toggle all Wave 1–3 switches, add custom
+  `KEY=VALUE` variables, inspect/copy the exact launch command, and monitor
+  live parsed FPS / frame-time / draw-count telemetry.
+
+---
+
+## Manual running
 
 ```bash
 export PROTON="$HOME/.local/share/Steam/steamapps/common/Proton - Experimental"
@@ -196,6 +238,14 @@ compute-shader fix should work as well.
 | `VICTORY_HOLES_ONCE` | `30` | Caches `VirtualQuery` uncommitted holes for 30 frames (plus cross-submission `PERSISTENT_MAPPED` cache); `=0` disables |
 | `VICTORY_FILE_CACHE` | `1` | Strips `FILE_FLAG_NO_BUFFERING` on read-only opens so Linux page cache buffers `.rpf` reads; `=0` disables |
 | `VICTORY_ALLOCATOR_TRIM` | `1` | Refreshes command allocators every 30 s (`VICTORY_ALLOCATOR_TRIM_S`) to bound driver memory growth; `=0` disables |
+| `VICTORY_FETCH_GUARD` | `1` | Synchronizes copy-queue relay fetches against in-flight direct-queue writes to prevent RDNA 2 TDRs; `=0` disables |
+| `VICTORY_FRONT_FAST` | `1` | Longest-first, block-claimed parallel CPU front-buffer refresh across helper threads; `=0` disables |
+| `VICTORY_GPU_READONLY_SPLIT` | `auto` | Splits console GPU-RO ranges (`0x8404`, etc.) out of `pending`; defaults to `1` only when `VICTORY_SEND_CHANGED=1` (explicit `0`/`1` overrides) |
+| `VICTORY_BVH_SIZE_COPY` | `1` | Fast GPU-side BVH post-build size copy without stalling CPU readback; `=0` disables |
+| `VICTORY_EARLY_DEPTH` | `1` | Emits hardware Early-Z / Hi-Z (`ForceEarlyDepthStencil`) in translated PS (v3) whenever `DB_SHADER_CONTROL` and outputs allow; `=0` disables |
+| `VICTORY_LINK_MESH` | `1` | Hybrid 32 KiB Mesh+PS output channel pruning (`KeptOutputs`) to fit heavy mesh shaders within D3D12 payload limits; `=0` disables |
+| `VICTORY_SCALAR_SPLITS` | `1` | Emits per-lane scalar split lowering in v3 translator (with RDNA2 `v_med3`/`v_cube*`/`v_bfm_b32`/`ftz` & bitcode opt pack); `=0` disables |
+| `VICTORY_WATER_TILE_SLOTS` | `1` | Translates water tile slot indexing safely for Wave32/RDNA2 GPUs; `=0` disables |
 | `VICTORY_NO_WATCHDOG` | `1` | Disables the title's 15 s internal hang watchdog during heavy world-load bursts (`=0` keeps it); `ASSERT_EXIT` (`0x4dcbc9d`) is always patched |
 | `VICTORY_LEVELS_ON_DEMAND` | `0` | Opt-in (`=1`); sparse/tiled mip streaming can cause missing surfaces or RADV GPUVM faults |
 
@@ -263,18 +313,19 @@ Measured on the reference setup (RX 6600 8 GiB, i5-9600KF 6C/6T, 16 GiB RAM,
 Proton Experimental 11 + `proton-writewatch-fast`, native 1280×720 in 210 s warm
 `diag` runs; `release` builds run faster without diagnostic counters):
 
-| Metric | Stock Proton `ntdll.so` | Wave 1 (`foxhound` + `proton-writewatch-fast`) | Wave 2 (`victory-amd` + `Whiplash` + `x86-64-v3`) |
-| --- | :---: | :---: | :---: |
-| `GetWriteWatch` (all threads / frame) | 130.2–186.7 ms | 2.0–2.9 ms | **~3.0 ms** (0 refused) |
-| Card hash / compare dispatches | 1,353 / 58 | 14 / 5 | **14 / 5** |
-| Upload BOs created (210 s) | — | 8,435 (5,460 MB) | **1,864 (2,625 MB)** (**4.5× fewer**) |
-| Shared GPU memory (GTT) in use | — | 4,279 MB | **3,660 MB** (**−619 MB**) |
-| Live host textures VRAM | — | 3,507 MB | **3,012 MB** (**−495 MB**) |
-| Descriptor views table | — | 20 MB | **10 MB** (**2× smaller**) |
-| Opening 3D scene (`700–980` draws) | — | 3.6 fps median (`175–721 ms`) | **8.7 fps median** (`106–146 ms`, **2.4×**) |
-| **Overall 3D mean / median / peak (`diag`)** | 3.3–5.1 fps | 4.39 / 4.40 / 7.4 fps | **5.60 / 5.80 / 9.4 fps** |
-| Pipeline library loaded from disk | 0 | 2,669+ | **2,669+** |
-| Crashes / GPU errors | 0 | 0 | **0** |
+| Metric | Stock Proton `ntdll.so` | Wave 1 (`foxhound` + `proton-writewatch-fast`) | Wave 2 (`victory-amd` + `Whiplash` + `x86-64-v3`) | Wave 3A/3B (`fetchguard` + `front_fast` + translator v3) |
+| --- | :---: | :---: | :---: | :---: |
+| `GetWriteWatch` (all threads / frame) | 130.2–186.7 ms | 2.0–2.9 ms | ~3.0 ms (0 refused) | **~3.0 ms** (0 refused) |
+| Card hash / compare dispatches | 1,353 / 58 | 14 / 5 | 14 / 5 | **14 / 5** |
+| Upload BOs created (210 s) | — | 8,435 (5,460 MB) | 1,864 (2,625 MB) | **1,864** (4.5× fewer than Wave 1) |
+| Shared GPU memory (GTT) in use | — | 4,279 MB | 3,660 MB (−619 MB) | **3,660 MB** |
+| Live host textures VRAM | — | 3,507 MB | 3,012 MB (−495 MB) | **3,012 MB** (`resting_bytes` accounted) |
+| Descriptor views table | — | 20 MB | 10 MB (2× smaller) | **10 MB** |
+| `Copies prep` per heavy 3D frame | — | — | ~230–310 MB | **178–255 MB (`39.6–76.9 ms`)** |
+| **3D peak / heavy scene (`diag`)** | 3.3–5.1 fps | 7.4 fps peak | 9.4 fps peak (5.80 median) | **11.0 fps peak (`91.3 ms`)** (Wave 3A); **6.5 fps** @ 2,660 draws (Wave 3B v3) |
+| Shader translator & GPU VALU suite | v2 | v2 | v2 | **v3 (`Early-Z`, 32 KiB Mesh+PS link, 34/34 RX 6600 VALU tests)** |
+| Pipeline library loaded from disk | 0 | 2,669+ | 2,669+ | **2,938 v3 translations (`host-pipelines.bin` 912 KB)** |
+| Crashes / GPU errors / refused PSOs | 0 | 0 | 0 | **0 / 0 / 0** |
 
 Menus and loading screens are frame-capped and run smoothly; in-world speed is
 now primarily limited by remaining guard `VirtualProtect` calls and CPU shadow
@@ -372,9 +423,14 @@ This fork builds on the work of:
   exact/trust/fenced, `SCRATCH_CHUNK=1 MiB`, zero-GTT `CardCpu::Cpu`,
   `DIRTY_CARDED`, `PERSISTENT_MAPPED` + `LevelIndex`, `HOLES_ONCE`,
   `merge_piece_avx2`, `canonical_placed`, `Pipeline::cached_host`,
-  `VICTORY_MESH_ONE_DIM`, `VICTORY_FILE_CACHE`, `ASSERT_EXIT`, `dsp_convolve`;
+  `VICTORY_MESH_ONE_DIM`, `VICTORY_FILE_CACHE`, `ASSERT_EXIT`, `dsp_convolve`,
+  `VICTORY_FETCH_GUARD`, `pool::pooled()` aliasing guard, ocean `SW_64KB_R_X`
+  readback, `VICTORY_LINK_MESH` (`KeptOutputs`), and the RDNA2 VALU/scalar/opt
+  translator v3 pack;
 - **Whiplash** — `VICTORY_WC_NO_BACK` pending safety (`FIX-05`), Intel
   `clzero` VEH race/COW fixes, `VICTORY_ALLOCATOR_TRIM`, dual-row `RowRuns`
-  CPU texture detiling, `VICTORY_DSTORAGE_PRIORITY`, and agent/findings discipline;
+  CPU texture detiling, `VICTORY_DSTORAGE_PRIORITY`, `VICTORY_FRONT_FAST`,
+  `VICTORY_GPU_READONLY_SPLIT`, `VICTORY_EARLY_DEPTH` (Hardware Early-Z), and
+  agent/findings discipline;
 - **FQY55kai/ZJOU-VICTORY**, **myokex/victory-amd**, **Geckomacabre**,
   **cxy0072019-sketch**, and others — see git history.
