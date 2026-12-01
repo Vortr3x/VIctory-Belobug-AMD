@@ -248,7 +248,7 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
 fn from_place() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
     crate::toggled!("VICTORY_COPIES_FROM_PLACE")
-        && (crate::pipeline::on_wine() || *ASKED.get_or_init(|| std::env::var_os("VICTORY_COPIES_FROM_PLACE").is_some_and(|v| v == "1")))
+        && (crate::on_wine() || *ASKED.get_or_init(|| std::env::var_os("VICTORY_COPIES_FROM_PLACE").is_some_and(|v| v == "1")))
 }
 
 /// The host copy of `[src, src + len)` if shaders write it, or the title

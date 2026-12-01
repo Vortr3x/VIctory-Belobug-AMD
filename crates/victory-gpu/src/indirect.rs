@@ -719,15 +719,11 @@ pub(crate) fn check(list: &HostList, src: (&ID3D12Resource, u64), clamped: (&ID3
     };
     let constants = [kind, src_at, dst_at];
     let l: &ID3D12GraphicsCommandList = &list.list;
-    let l7 = if narrow() { list.list.list7() } else { None };
     // SAFETY: an open list; our root signature and pipeline; live buffers.
     // The compute passes before it (the title's, and the pass that clamped
     // the record) are done first, as before a clamp recorded here.
     unsafe {
-        match l7 {
-            Some(l7) => wait(l7, COMPUTE, COMPUTE),
-            None => l.ResourceBarrier(&[uav_barrier()]),
-        }
+        l.ResourceBarrier(&[uav_barrier()]);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRoot32BitConstants(0, 3, constants.as_ptr().cast(), 0);
@@ -3416,7 +3412,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             }
         }
         let _ = crate::host::order_checked();
-        let (mut table, scratch) = open_batch(&list, (1, &source), &[]).unwrap();
+        let (mut table, scratch) = open_batch(&list, (1, &source), &[], true).unwrap();
         let three = table.place(1, 0, 2).unwrap();
         let none = table.place(1, 64, 2).unwrap();
         assert!(check(&list, (&source, 0), (&scratch, three), 2));

@@ -364,7 +364,7 @@ fn in_place_alone() -> bool {
 fn order_epochs() -> bool {
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     crate::toggled!("VICTORY_ORDER_EPOCHS")
-        && (crate::pipeline::on_wine() || *ASKED.get_or_init(|| std::env::var_os("VICTORY_ORDER_EPOCHS").is_some_and(|v| v == "1")))
+        && (crate::on_wine() || *ASKED.get_or_init(|| std::env::var_os("VICTORY_ORDER_EPOCHS").is_some_and(|v| v == "1")))
 }
 
 /// `VICTORY_ORDER_EPOCHS_CHECK=1` ([`order_epochs`]).
