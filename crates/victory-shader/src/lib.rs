@@ -26,7 +26,12 @@ pub mod structure;
 /// translated before is kept across the rebuild. `victory shaders`
 /// translates again what an earlier build of the translator cached and says
 /// how many came out different: if any did, the bump was due.
-pub const TRANSLATOR_VERSION: u32 = 2;
+pub const TRANSLATOR_VERSION: u32 = 3;
+
+/// Comma-separated list of every `VICTORY_*` environment variable literal
+/// scanned from `crates/victory-shader/src` at build time (`build.rs`), used by
+/// `victory-gpu::shader_cache` tests to verify no translator switch is missed.
+pub const SHADER_SWITCHES_CSV: &str = env!("VICTORY_SHADER_SWITCHES");
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

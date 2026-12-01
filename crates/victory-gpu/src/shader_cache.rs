@@ -120,9 +120,12 @@ fn build() -> [u8; 32] {
             "VICTORY_FIRSTLANE_OWN",
             "VICTORY_FIRST_HALF",
             "VICTORY_STRICT_JOINS",
+            "VICTORY_SCALAR_SPLITS",
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            "VICTORY_EARLY_DEPTH",
+            "VICTORY_WATER_TILE_SLOTS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -198,8 +201,12 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         1
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        const BUILD_LEN: usize = 32;
+        if input.len() < BUILD_LEN {
+            anyhow::bail!("shader cache entry shorter than {BUILD_LEN}-byte build key");
+        }
         self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
+        let shader = (self.translate)(&input[BUILD_LEN..]).map_err(anyhow::Error::msg)?;
         Ok(encode(&shader, self.source))
     }
 }
@@ -584,5 +591,70 @@ mod tests {
         // (Other tests count too; these at least.)
         let (s, r, c) = stale_counts();
         assert!(s >= stale + 2 && r > refreshed && c > changed, "{s} {r} {c}");
+    }
+
+    /// Guardrail: every `VICTORY_*` environment variable scanned out of
+    /// `crates/victory-shader/src` at build time must either be explicitly
+    /// keyed in `shader_cache::build()` or known to be non-translation-affecting
+    /// (diagnostic/test/pipeline-link switches).
+    #[test]
+    fn every_translator_switch_is_keyed() {
+        const KEYED: &[&str] = &[
+            "VICTORY_WAVE_WIDE",
+            "VICTORY_WAVE_DEEP_SKIPS",
+            "VICTORY_WAVE_OWN_BITS",
+            "VICTORY_WAVE_LOCAL",
+            "VICTORY_LDS_FLAGS",
+            "VICTORY_F16_NEAREST",
+            "VICTORY_HELPER_OWN",
+            "VICTORY_FIRSTLANE_OWN",
+            "VICTORY_FIRST_HALF",
+            "VICTORY_STRICT_JOINS",
+            "VICTORY_SCALAR_SPLITS",
+            "VICTORY_MESH_OUTPUT_STRICT",
+            "VICTORY_BVH_FENCES",
+            "VICTORY_BVH_BOUNDS",
+            "VICTORY_EARLY_DEPTH",
+            "VICTORY_WATER_TILE_SLOTS",
+            // Handled via dedicated accessors in `build()` / `host_settings()`:
+            "VICTORY_SHADER_LOOP_LIMIT",
+            "VICTORY_GROUP_SYNC",
+            "VICTORY_SHADER_OPT",
+            "VICTORY_PORT_CBV",
+            "VICTORY_RDNA_FLOAT",
+            "VICTORY_HOST_RDNA",
+            "VICTORY_HOST_WAVE",
+            "VICTORY_HOST_MAX_WAVE",
+            "VICTORY_VIEW_LIMIT",
+            // Pipeline-stage, diagnostic, or test-only switches (do not alter cached standalone translation):
+            "VICTORY_LINK_MESH",
+            "VICTORY_CONSOLE_DXC",
+            "VICTORY_D3D12_ADAPTER",
+            "VICTORY_D3D12_DEBUG",
+            "VICTORY_DESC_WHY",
+            "VICTORY_DIFF_ONLY",
+            "VICTORY_DXIL",
+            "VICTORY_EMIT_DUMP",
+            "VICTORY_GPU",
+            "VICTORY_PC_DXC",
+            "VICTORY_PROBE",
+            "VICTORY_RAW_VIEWS",
+            "VICTORY_REF_PS",
+            "VICTORY_REF_VS",
+            "VICTORY_SHADER_CENSUS",
+            "VICTORY_SHADER_FRESH",
+            "VICTORY_SHADER_KEY",
+            "VICTORY_SHADER_SOURCE_HASH",
+            "VICTORY_SHADER_SWITCHES",
+            "VICTORY_WARP",
+            "VICTORY_WAVE_DUMP",
+            "VICTORY_WAVE_WHY",
+        ];
+        for sw in victory_shader::SHADER_SWITCHES_CSV.split(',').filter(|s| !s.is_empty()) {
+            assert!(
+                KEYED.contains(&sw),
+                "unkeyed translator switch `{sw}` in crates/victory-shader: add it to shader_cache::build()!"
+            );
+        }
     }
 }

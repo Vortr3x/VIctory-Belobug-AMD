@@ -111,12 +111,14 @@ mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
 mod wave;
+mod water_tile_slots;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
+pub use container::MESH_OUTPUT_LIMIT;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave};
 pub use rect::rect_list_gs;
@@ -155,6 +157,74 @@ pub fn loop_limit() -> u32 {
 pub fn helper_own() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_OWN").is_none_or(|v| v != "0"))
+}
+
+/// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: depth
+/// and stencil tests (and depth write) run before the program, matching HLSL
+/// `[earlydepthstencil]`.
+pub(crate) const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
+/// `DB_SHADER_CONTROL`'s Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE,
+/// STENCIL_OP_VAL_EXPORT_ENABLE, and MASK_EXPORT_ENABLE (coverage).
+const DEPTH_STENCIL_EXPORT: u32 = 0b111 | (1 << 8);
+
+/// Whether pixel programs whose console `DB_SHADER_CONTROL` requests
+/// `DEPTH_BEFORE_SHADER` (and export no depth/stencil/coverage) emit DXIL
+/// `ForceEarlyDepthStencil` (`VICTORY_EARLY_DEPTH=0` disables; keyed in
+/// `shader_cache.rs`).
+pub fn early_depth() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_none_or(|v| v != "0"))
+}
+
+/// What a pixel program gets of its console code's early depth test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EarlyDepth {
+    NotAsked,
+    Given,
+    Off,
+    Exports,
+}
+
+/// Pure classifier for [`early_depth`], rejecting any program that exports
+/// depth, stencil, or `SV_Coverage` (Vulkan/RADV forbids `EarlyFragmentTests`
+/// with `SampleMask` / `DepthReplacing` / `StencilRefReplacingEXT`).
+pub(crate) fn early_depth_of(
+    db_shader_control: u32,
+    outputs: &[container::SigElement],
+    on: bool,
+) -> EarlyDepth {
+    if db_shader_control & DEPTH_BEFORE_SHADER == 0 {
+        EarlyDepth::NotAsked
+    } else if db_shader_control & DEPTH_STENCIL_EXPORT != 0
+        // SV_Coverage (14), SV_Depth (17), SV_DepthLessEqual (18),
+        // SV_DepthGreaterEqual (19), SV_StencilRef (20).
+        || outputs.iter().any(|o| matches!(o.kind, 14 | 17..=20))
+    {
+        EarlyDepth::Exports
+    } else if on {
+        EarlyDepth::Given
+    } else {
+        EarlyDepth::Off
+    }
+}
+
+pub(crate) static EARLY_DEPTH_COUNTS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Pixel programs translated since start with `DEPTH_BEFORE_SHADER`:
+/// `[given_early_depth, skipped_switch_off, skipped_exports]`.
+pub fn early_depth_counts() -> [u64; 3] {
+    EARLY_DEPTH_COUNTS
+        .each_ref()
+        .map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether mesh shaders exceeding D3D12's 32 KiB output limit are re-translated
+/// linked with their paired pixel shader to prune unread arbitrary outputs
+/// (`VICTORY_LINK_MESH=0` disables; on by default).
+pub fn link_mesh() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LINK_MESH").is_none_or(|v| v != "0"))
 }
 
 /// Which of a translated program's group barriers wait for the whole
@@ -410,13 +480,111 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
-fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
+/// Combined vertex + primitive output byte size of an emitted mesh shader
+/// container (`None` for non-mesh containers or malformed headers).
+pub fn mesh_output_bytes(dxil: &[u8]) -> Option<u64> {
+    let c = Container::parse(dxil).ok()?;
+    let psv = c.part(FourCC::PSV0)?.data;
+    // RuntimeInfo v2 header: 4-byte size prefix (>= 48), then 48-byte info
+    // block with stage at +24 (13 = mesh), max_vertices at +12,
+    // max_primitives at +14.
+    if crate::dxbc::u32_at(psv, 0).ok()? < 48 || *psv.get(4 + 24)? != 13 {
+        return None;
+    }
+    let u16_at = |off: usize| -> Option<u32> {
+        let b: [u8; 2] = psv.get(off..off + 2)?.try_into().ok()?;
+        Some(u32::from(u16::from_le_bytes(b)))
+    };
+    let max_vertices = u16_at(4 + 12)?;
+    let max_primitives = u16_at(4 + 14)?;
+    let outputs = c
+        .part(FourCC::OSG1)
+        .and_then(|p| signature(p.data).ok())
+        .unwrap_or_default();
+    let prims = c
+        .part(FourCC::PSG1)
+        .and_then(|p| signature(p.data).ok())
+        .unwrap_or_default();
+    Some(container::mesh_output_bytes(
+        &outputs,
+        &prims,
+        max_vertices,
+        max_primitives,
+    ))
+}
+
+/// Arbitrary (`kind == 0`) input channels read by an emitted pixel shader,
+/// keyed by `(UPPERCASE_NAME, semantic_index)` -> 4-bit absolute channel mask,
+/// plus whether any arbitrary input element has unread channels (needing PS
+/// signature pruning to stay matched with the pruned mesh shader).
+fn pixel_input_reads(dxil: &[u8]) -> Result<(lower::KeptOutputs, bool), ShaderError> {
+    let c = Container::parse(dxil)?;
+    let Some(part) = c.part(FourCC::ISG1) else {
+        return Ok((lower::KeptOutputs::new(), false));
+    };
+    let mut reads = lower::KeptOutputs::new();
+    let mut has_unread = false;
+    let count = crate::dxbc::u32_at(part.data, 0)? as usize;
+    let base = crate::dxbc::u32_at(part.data, 4)? as usize;
+    for i in 0..count {
+        let at = base + 32 * i;
+        // System value at +12: 0 is arbitrary (non-SV).
+        if crate::dxbc::u32_at(part.data, at + 12)? != 0 {
+            continue;
+        }
+        let name_at = crate::dxbc::u32_at(part.data, at + 4)? as usize;
+        let name = part
+            .data
+            .get(name_at..)
+            .and_then(|s| s.split(|&b| b == 0).next())
+            .ok_or(ShaderError::Malformed("signature name out of bounds"))?;
+        let index = crate::dxbc::u32_at(part.data, at + 8)?;
+        let mask = *part
+            .data
+            .get(at + 24)
+            .ok_or(ShaderError::Malformed("truncated"))?;
+        let rw = *part
+            .data
+            .get(at + 25)
+            .ok_or(ShaderError::Malformed("truncated"))?;
+        if (mask & !rw) != 0 {
+            has_unread = true;
+        }
+        if rw != 0 {
+            let key = (String::from_utf8_lossy(name).to_ascii_uppercase(), index);
+            *reads.entry(key).or_insert(0) |= rw;
+        }
+    }
+    Ok((reads, has_unread))
+}
+
+struct Prepared<'a> {
+    c: Container<'a>,
+    native: NativeProgram,
+    p: ir::Program,
+    st: structure::Structured,
+    io: io::Io,
+    res: resource::Resources,
+}
+
+/// Brings a console program into the form this host translates, where one differs from the
+/// program as the title has it: on a host of 32-lane waves the water light's tile lists take
+/// a slot a lane ([`water_tile_slots`]). [`translate`] does this itself; a caller that parses
+/// the container and calls [`emit`] calls this first. Returns whether the program changed.
+pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
+    lower::host_max_wave() == 32
+        && c.digest == water_tile_slots::CONTAINER
+        && water_tile_slots::on()
+        && water_tile_slots::rewrite(native)
+}
+
+fn prepare(container: &[u8]) -> Result<Prepared<'_>, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -428,14 +596,92 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    // The water light's tile lists on a host of 32-lane waves: a slot a lane
+    // ([`water_tile_slots`]), so no tile is lost between the two host waves of a group.
+    host_form(&c, &mut native);
     let p = crate::spill::build(&native)?;
-    // Structurisation first: tracing per-lane descriptors needs it (its
-    // failure is reported after the earlier stages').
     let st = structure::structure(&p);
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    Ok(Prepared { c, native, p, st, io, res })
+}
+
+fn emit_pruned_with_retries(
+    prep: &Prepared<'_>,
+    keep: Option<&lower::KeptOutputs>,
+) -> Result<HostShader, ShaderError> {
+    let run = || {
+        let original = emit_program_pruned(&prep.c, &prep.native, &prep.p, &prep.st, &prep.io, &prep.res, keep)
+            .map(|(shader, _)| shader);
+        if !matches!(original, Err(ShaderError::Unsupported { .. })) {
+            return original;
+        }
+        let edges = threading::constant_edges(&prep.p, &prep.st);
+        if edges.is_empty() {
+            return original;
+        }
+        let p = ir::thread_edges(&prep.p, &edges)?;
+        let st = structure::structure(&p)?;
+        let io = io::raise(&p, &prep.native)?;
+        let res = resource::track(&p, &prep.native.layout, prep.native.stage, Some(&st))?;
+        emit_program_pruned(&prep.c, &prep.native, &p, &st, &io, &res, keep).map(|(shader, _)| shader)
+    };
+    match run() {
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
+            lower::with_first_half_pairs(run)
+        }
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
+            lower::with_mask_ops_on_numbers(run)
+        }
+        other => other,
+    }
+}
+
+/// Re-translates a mesh shader together with its paired pixel shader (or
+/// `None` for depth-only draws), pruning arbitrary mesh outputs the pixel
+/// shader never reads so the mesh shader fits within [`MESH_OUTPUT_LIMIT`]
+/// (32 KiB) while keeping both stages' signatures linked for D3D12.
+///
+/// When `pixel` passes `(container_bytes, Some(already_translated_dxil))`,
+/// input reads are inspected directly from the cached PS DXIL without
+/// translating the pixel shader twice, and PS re-translation is skipped when
+/// every arbitrary PS input channel is already read (returning `None` for PS
+/// so the caller keeps the cached PS).
+pub fn translate_linked(
+    mesh: &[u8],
+    pixel: Option<(&[u8], Option<&[u8]>)>,
+) -> Result<(HostShader, Option<HostShader>), ShaderError> {
+    let mp = prepare(mesh)?;
+    let Some((ps_bytes, ps_dxil)) = pixel else {
+        let empty = lower::KeptOutputs::new();
+        let linked_ms = emit_pruned_with_retries(&mp, Some(&empty))?;
+        return Ok((linked_ms, None));
+    };
+    let (reads, ps_needs_prune, pp) = if let Some(dxil) = ps_dxil {
+        let (reads, needs) = pixel_input_reads(dxil)?;
+        (reads, needs, None)
+    } else {
+        let pp = prepare(ps_bytes)?;
+        let full_ps = emit_pruned_with_retries(&pp, None)?;
+        let (reads, needs) = pixel_input_reads(&full_ps.dxil)?;
+        (reads, needs, Some(pp))
+    };
+    let linked_ms = emit_pruned_with_retries(&mp, Some(&reads))?;
+    if !ps_needs_prune {
+        return Ok((linked_ms, None));
+    }
+    let pp = match pp {
+        Some(pp) => pp,
+        None => prepare(ps_bytes)?,
+    };
+    let linked_ps = emit_pruned_with_retries(&pp, Some(&reads))?;
+    Ok((linked_ms, Some(linked_ps)))
+}
+
+fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let prep = prepare(container)?;
+    emit(&prep.c, &prep.native, &prep.p, &prep.st, &prep.io, &prep.res)
 }
 
 /// [`emit`] with the same second tries as [`translate`] (first halves of
@@ -472,6 +718,33 @@ pub fn emit(
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
+    // A scalar a per-lane branch's region writes and a join after it reads
+    // (`lower::scalar_splits`): the console's wave runs that region once for every lane, so
+    // those branches are taken wave-wide, as the console takes them. A console wave run as
+    // two host waves needs group barriers inside them (`VICTORY_WAVE_WIDE=1`, see below);
+    // without it, and wherever the branches cannot be widened, the per-lane form stays.
+    // `VICTORY_SCALAR_SPLITS=0`: not looked for. (Found by the RDNA2 oracle, `oracle_tests`.)
+    if native.stage == HwStage::Cs && std::env::var_os("VICTORY_SCALAR_SPLITS").is_none_or(|v| v != "0") {
+        let splits = lower::scalar_splits(p, st).unwrap_or_default();
+        let halves = native.wave64 && lower::host_max_wave() == 32;
+        let wide_on = lower::wave_wide_on();
+        if !splits.is_empty() && (!halves || wide_on) {
+            let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+            match widen(c, native, p, &splits, why) {
+                Ok((shader, wave)) if !(halves && wave == Some(64)) => {
+                    if why {
+                        eprintln!("SCALAR-SPLITS {} branches taken wave-wide", splits.len());
+                    }
+                    return Ok(shader);
+                }
+                other => {
+                    if why {
+                        eprintln!("SCALAR-SPLITS not widened: {:?}", other.err());
+                    }
+                }
+            }
+        }
+    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -542,7 +815,7 @@ pub fn emit(
         // lost the card in a submission of two programs that had just moved to it
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
         // has no barrier, stays on.
-        let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1");
+        let wide_on = lower::wave_wide_on();
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -572,7 +845,7 @@ pub fn emit(
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, why);
+                        let again = widen(c, native, base, &[], why);
                         report("wave-wide branches", &again);
                         if done(&again) {
                             return again.map(|(shader, _)| shader);
@@ -634,7 +907,7 @@ pub fn emit(
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some());
+            let again = widen(c, native, p, &[], std::env::var_os("VICTORY_WAVE_WHY").is_some());
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -670,6 +943,7 @@ fn widen(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
+    seed: &[usize],
     why: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
@@ -688,9 +962,16 @@ fn widen(
         }
         _ => return Err(NOT),
     }
-    let mut wide = std::collections::HashSet::new();
+    let mut wide: std::collections::HashSet<usize> = seed.iter().copied().collect();
     loop {
         let st = structure::structure_wide(p, &wide)?;
+        // Branches around scalars the wave writes once (`lower::scalar_splits`) that this
+        // round's structure still has per lane: wave-wide too.
+        let scalars: Vec<usize> = lower::scalar_splits(p, &st).unwrap_or_default().into_iter().filter(|b| !wide.contains(b)).collect();
+        if !scalars.is_empty() {
+            wide.extend(scalars);
+            continue;
+        }
         let io = io::raise(p, native)?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
@@ -730,6 +1011,18 @@ fn emit_program(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    emit_program_pruned(c, native, p, st, io, res, None)
+}
+
+fn emit_program_pruned(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    keep: Option<&lower::KeptOutputs>,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
@@ -794,17 +1087,20 @@ fn emit_program(
         }
         _ => 0,
     };
-    let l = lower::lower(&lower::Parts {
-        native,
-        p,
-        st,
-        io,
-        res,
-        inputs,
-        outputs,
-        prims,
-        mesh_stride,
-    })?;
+    let l = lower::lower_pruned(
+        &lower::Parts {
+            native,
+            p,
+            st,
+            io,
+            res,
+            inputs,
+            outputs,
+            prims,
+            mesh_stride,
+        },
+        keep,
+    )?;
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,

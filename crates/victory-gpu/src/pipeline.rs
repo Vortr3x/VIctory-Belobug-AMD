@@ -58,6 +58,9 @@ pub(crate) struct ComputeHead {
 /// same bytes.
 pub(crate) struct Shader {
     pub(crate) stage: &'static str,
+    /// Full BLAKE3 hash of `container`, used as the cache key for linked pairs.
+    #[cfg(windows)]
+    full_hash: [u8; 32],
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
@@ -115,6 +118,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
                 stage,
+                #[cfg(windows)]
+                full_hash: *full.as_bytes(),
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
                 #[cfg(windows)]
@@ -202,6 +207,96 @@ impl Shader {
         let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
         victory_shader::native_programs(part.data).ok()
     }
+
+    fn from_translated(source: &Shader, translated: Translated) -> Arc<Shader> {
+        let cell = OnceLock::new();
+        let _ = cell.set(Some(translated));
+        Arc::new(Shader {
+            stage: source.stage,
+            full_hash: source.full_hash,
+            hash: source.hash.clone(),
+            container: source.container.clone(),
+            ambient: source.ambient,
+            probe: source.probe,
+            translated: cell,
+        })
+    }
+}
+
+#[cfg(windows)]
+struct LinkedPair {
+    mesh: Arc<Shader>,
+    pixel: Option<Arc<Shader>>,
+}
+
+#[cfg(windows)]
+type LinkedKey = ([u8; 32], Option<[u8; 32]>);
+
+/// Re-translates a mesh shader together with its paired pixel shader (if any)
+/// so arbitrary mesh outputs unread by the pixel shader are pruned under
+/// D3D12's 32 KiB mesh output limit (`victory_shader::emit::MESH_OUTPUT_LIMIT`).
+#[cfg(windows)]
+pub(crate) fn translate_linked(
+    ms: &Arc<Shader>,
+    ps: Option<&Arc<Shader>>,
+) -> Option<(Arc<Shader>, Option<Arc<Shader>>)> {
+    static LINKED: Mutex<Option<HashMap<LinkedKey, Option<LinkedPair>>>> = Mutex::new(None);
+    let key: LinkedKey = (ms.full_hash, ps.map(|p| p.full_hash));
+    if let Some(hit) = LINKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&key))
+    {
+        return hit.as_ref().map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
+    }
+    let clone_meta = |orig: &Translated, host: victory_shader::emit::HostShader| {
+        let tables = crate::draw::TablePlan::new(&orig.used, &host.root_indexed_views);
+        Translated {
+            host,
+            threads: orig.threads,
+            used: orig.used.clone(),
+            tables,
+            stores: orig.stores,
+            stores_by_address: orig.stores_by_address,
+            picks: std::sync::atomic::AtomicU8::new(orig.picks.load(std::sync::atomic::Ordering::Relaxed)),
+        }
+    };
+    let ps_arg = ps.map(|p| (p.container.as_slice(), p.translated().map(|t| t.host.dxil.as_slice())));
+    let result = match victory_shader::emit::translate_linked(&ms.container, ps_arg) {
+        Ok((ms_host, ps_host)) => {
+            let ms_bytes = victory_shader::emit::mesh_output_bytes(&ms_host.dxil);
+            let ms_orig = ms.translated()?;
+            let mesh = Shader::from_translated(ms, clone_meta(ms_orig, ms_host));
+            let pixel = match (ps, ps_host) {
+                (Some(p), Some(host)) => {
+                    let ps_orig = p.translated()?;
+                    Some(Shader::from_translated(p, clone_meta(ps_orig, host)))
+                }
+                (Some(p), None) => Some(p.clone()),
+                _ => None,
+            };
+            tracing::info!(
+                mesh = %ms.hash,
+                pixel = ps.map_or("none", |p| p.hash.as_str()),
+                bytes = ms_bytes,
+                "mesh and pixel linked under 32 KiB output budget (VICTORY_LINK_MESH)"
+            );
+            Some(LinkedPair { mesh, pixel })
+        }
+        Err(e) => {
+            tracing::warn!(
+                mesh = %ms.hash,
+                pixel = ps.map_or("none", |p| p.hash.as_str()),
+                error = %e,
+                "linked mesh/pixel translation failed; the pipeline is refused"
+            );
+            None
+        }
+    };
+    let out = result.as_ref().map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
+    LINKED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, result);
+    out
 }
 
 #[cfg(windows)]
