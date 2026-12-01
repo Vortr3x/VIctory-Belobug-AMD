@@ -119,13 +119,41 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
     )
 }
 
+/// Whether dual-source blending normalization runs (`VICTORY_DUAL_SOURCE=0`
+/// leaves dual-source blend state untouched as an A/B escape hatch). Default ON
+/// so transmissive eye/alpha/VFX PSOs using `SRC1_*` on RT0 do not fail with
+/// `E_INVALIDARG` on vkd3d-proton or native D3D12 when RT1..7 are enabled.
+fn dual_source_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DUAL_SOURCE").is_none_or(|v| v != "0"))
+}
+
+/// Whether a target blends with the pixel shader's second output (`SRC1_*`).
+fn dual_source(t: &D3D12_RENDER_TARGET_BLEND_DESC) -> bool {
+    let second = |f: D3D12_BLEND| {
+        matches!(
+            f,
+            D3D12_BLEND_SRC1_COLOR
+                | D3D12_BLEND_INV_SRC1_COLOR
+                | D3D12_BLEND_SRC1_ALPHA
+                | D3D12_BLEND_INV_SRC1_ALPHA
+        )
+    };
+    t.BlendEnable.as_bool()
+        && [t.SrcBlend, t.DestBlend, t.SrcBlendAlpha, t.DestBlendAlpha]
+            .into_iter()
+            .any(second)
+}
+
 /// The title's blend state as the host takes it: blending off on integer
-/// render targets. The console ignores blending there, and titles leave it
-/// on (the world sets it on an `R8_UINT` target), but D3D12 does not allow
-/// it: vkd3d-proton refuses such a pipeline with `E_INVALIDARG` ("using
-/// integer format is not supported"), and its draws are lost. With one
-/// description for every target, each target gets its own copy so the
-/// others keep theirs.
+/// render targets, and for dual-source blending on target 0 only.
+///
+/// The console ignores blending on integer targets, and titles leave it on
+/// (the world sets it on an `R8_UINT` target), but D3D12 refuses it with
+/// `E_INVALIDARG`. Dual-source blending (`SRC1_*` on RT0) is only legal for
+/// target 0; on vkd3d-proton blending on RT1..7 fails `E_INVALIDARG` (dropping
+/// transmissive eye and alpha VFX PSOs), and native D3D12 also requires
+/// `NumRenderTargets <= 1` and `RTFormats[1..] = UNKNOWN`.
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
@@ -134,20 +162,54 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
             .BlendEnable
             .as_bool()
     };
-    if !(0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
-        return *blend;
-    }
     let mut host = *blend;
-    if !per_target {
-        host.IndependentBlendEnable = true.into();
-        host.RenderTarget = [blend.RenderTarget[0]; 8];
+    if (0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
+        if !per_target {
+            host.IndependentBlendEnable = true.into();
+            host.RenderTarget = [blend.RenderTarget[0]; 8];
+        }
+        for i in 0..count {
+            if integer_format(targets.RTFormats[i]) {
+                host.RenderTarget[i].BlendEnable = false.into();
+            }
+        }
     }
-    for i in 0..count {
-        if integer_format(targets.RTFormats[i]) {
-            host.RenderTarget[i].BlendEnable = false.into();
+    if dual_source_enabled() && dual_source(&host.RenderTarget[0]) {
+        if count > 1 && !host.IndependentBlendEnable.as_bool() {
+            host.IndependentBlendEnable = true.into();
+            host.RenderTarget = [host.RenderTarget[0]; 8];
+        }
+        for t in &mut host.RenderTarget[1..] {
+            t.BlendEnable = false.into();
+            t.SrcBlend = D3D12_BLEND_ONE;
+            t.DestBlend = D3D12_BLEND_ZERO;
+            t.SrcBlendAlpha = D3D12_BLEND_ONE;
+            t.DestBlendAlpha = D3D12_BLEND_ZERO;
+            t.RenderTargetWriteMask = 0;
         }
     }
     host
+}
+
+/// Host-legal blend state and render-target array pair for PSO creation.
+/// When RT0 uses dual-source blending (`SRC1_*`), clamps `NumRenderTargets`
+/// to `<= 1` and sets `RTFormats[1..] = UNKNOWN` in addition to clearing
+/// RT1..7 blend/write masks.
+fn host_blend_and_targets(
+    blend: &D3D12_BLEND_DESC,
+    targets: &D3D12_RT_FORMAT_ARRAY,
+) -> (D3D12_BLEND_DESC, D3D12_RT_FORMAT_ARRAY) {
+    let host_b = host_blend(blend, targets);
+    let mut host_t = *targets;
+    if dual_source_enabled() && dual_source(&host_b.RenderTarget[0]) {
+        if host_t.NumRenderTargets > 1 {
+            host_t.NumRenderTargets = 1;
+        }
+        for f in &mut host_t.RTFormats[1..] {
+            *f = DXGI_FORMAT_UNKNOWN;
+        }
+    }
+    (host_b, host_t)
 }
 
 impl GraphicsState {
@@ -626,6 +688,7 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        super::sampler_order::before(&host.device, &samplers);
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -747,6 +810,7 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
         }
+        let (blend_state, targets) = host_blend_and_targets(&g.blend, &g.targets);
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -758,7 +822,7 @@ impl HostPipeline {
                     BytecodeLength: gs.len(),
                 }
             }),
-            BlendState: host_blend(&g.blend, &g.targets),
+            BlendState: blend_state,
             SampleMask: g.sample_mask,
             RasterizerState: g.rasterizer,
             DepthStencilState: g.depth,
@@ -773,8 +837,8 @@ impl HostPipeline {
                 RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 _ => g.topology,
             },
-            NumRenderTargets: g.targets.NumRenderTargets,
-            RTVFormats: g.targets.RTFormats,
+            NumRenderTargets: targets.NumRenderTargets,
+            RTVFormats: targets.RTFormats,
             DSVFormat: g.depth_format,
             SampleDesc: g.samples,
             ..Default::default()
@@ -1000,16 +1064,17 @@ fn mesh_pipeline(
         samples: Sub<DXGI_SAMPLE_DESC>,
         topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
     }
+    let (blend_state, targets) = host_blend_and_targets(&g.blend, &g.targets);
     let build = |depth: Sub<_>| {
         let mut stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend_state),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth,
-            targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
+            targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
             samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
             topology: Sub(
@@ -1024,11 +1089,11 @@ fn mesh_pipeline(
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend_state),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
-            targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
+            targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
             samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
             topology: Sub(
@@ -1318,6 +1383,23 @@ mod tests {
         let mut t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM]);
         t.RTFormats[1] = DXGI_FORMAT_R8_UINT;
         assert_eq!(host_blend(&blending(false), &t), blending(false));
+    }
+
+    #[test]
+    fn dual_source_strips_other_targets_and_formats() {
+        let mut b = blending(false);
+        b.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC1_COLOR;
+        let t = targets(&[DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM]);
+        let (hb, ht) = host_blend_and_targets(&b, &t);
+        assert!(hb.IndependentBlendEnable.as_bool());
+        assert!(hb.RenderTarget[0].BlendEnable.as_bool());
+        assert_eq!(hb.RenderTarget[0].DestBlend, D3D12_BLEND_INV_SRC1_COLOR);
+        assert!(!hb.RenderTarget[1].BlendEnable.as_bool());
+        assert_eq!(hb.RenderTarget[1].RenderTargetWriteMask, 0);
+        assert_eq!(hb.RenderTarget[1].DestBlend, D3D12_BLEND_ZERO);
+        assert_eq!(ht.NumRenderTargets, 1);
+        assert_eq!(ht.RTFormats[0], DXGI_FORMAT_R16G16B16A16_FLOAT);
+        assert_eq!(ht.RTFormats[1], DXGI_FORMAT_UNKNOWN);
     }
 
     const VS: &str = "float4 main(uint i : SV_VertexID) : SV_Position {

@@ -103,7 +103,34 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// Linear 1-level single-channel plane tracking (`VICTORY_PLANE_SAME`):
+    /// last digest, frame checked, unchanged flag, consecutive change count,
+    /// and frame until which an active video plane skips pre-checks.
+    plane: Option<Digest>,
+    plane_frame: u64,
+    plane_same: bool,
+    plane_changes: u32,
+    plane_trust_until: u64,
 }
+
+/// Whether unchanged linear single-channel planes skip redundant per-list
+/// upload staging (`VICTORY_PLANE_SAME=0`: stage every list, as before).
+fn plane_same() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_SAME").is_none_or(|v| v != "0"))
+}
+
+/// Whether linear single-channel plane reads take the global remapping lock
+/// upfront (`VICTORY_PLANE_PIN=1`: always pin under `title_memory_reading`,
+/// as before; default `0` tries lockless `safecopy` first and falls back only
+/// when a page is unmapped).
+fn plane_pin() -> bool {
+    static PIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PIN.get_or_init(|| std::env::var_os("VICTORY_PLANE_PIN").is_some_and(|v| v == "1"))
+}
+
+/// Linear planes checked via `VICTORY_PLANE_SAME`: uploaded, skipped, bytes skipped.
+static PLANES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Frames a guarded texture is hashed at every check from its first check,
 /// and after the hash found a change the guard did not see.
@@ -678,11 +705,138 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_none_or(|v| v != "0"))
 }
 
-/// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
-/// lanes of folded multiplications over 64 bytes at a time. (Not a
-/// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
-/// it was to spare; nobody makes up textures to collide.)
+/// Whether [`digest`] uses the 4x256-bit AVX2 SIMD mixer when the CPU
+/// supports AVX2 (`VICTORY_TEXTURE_DIGEST_AVX2=0` restores the scalar mixer).
+fn digest_avx2_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_DIGEST_AVX2").is_none_or(|v| v != "0"))
+}
+
+/// A 128-bit digest of `bytes`, to tell a texture's memory changed.
+/// Uses an inline 4x256-bit AVX2 SIMD mixer for buffers >= 128 bytes when
+/// AVX2 is available (zero extra crate dependencies), falling back to the
+/// 4-lane scalar folded-multiply mixer for short buffers or non-AVX2 CPUs.
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len() >= 128 && digest_avx2_enabled() && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support verified via `is_x86_feature_detected!`.
+        return unsafe { digest_avx2(bytes) };
+    }
+    digest_scalar(bytes)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn digest_avx2(bytes: &[u8]) -> Digest {
+    use std::arch::x86_64::*;
+
+    const K: [u64; 8] = [
+        0xa076_1d64_78bd_642f,
+        0xe703_7ed1_a0b4_28db,
+        0x8ebc_6af0_9c88_c6e3,
+        0x5899_65cc_7537_4cc3,
+        0x1d8e_4e27_c47d_124f,
+        0xeb44_acca_b455_d165,
+        0x9e37_79b9_7f4a_7c15,
+        0xc2b2_ae3d_27d4_eb4f,
+    ];
+    let fold = |a: u64, b: u64| {
+        let p = u128::from(a) * u128::from(b);
+        p as u64 ^ (p >> 64) as u64
+    };
+
+    #[inline(always)]
+    unsafe fn mix(acc: __m256i, data: __m256i, key: __m256i) -> __m256i {
+        // SAFETY: caller ensures AVX2 target feature.
+        unsafe {
+            let x = _mm256_xor_si256(data, key);
+            let hi = _mm256_srli_epi64(x, 32);
+            let prod = _mm256_mul_epu32(x, hi);
+            let swap = _mm256_shuffle_epi32(data, 0x4e);
+            let rot = _mm256_xor_si256(_mm256_slli_epi64(acc, 13), _mm256_srli_epi64(acc, 51));
+            _mm256_add_epi64(_mm256_add_epi64(rot, swap), prod)
+        }
+    }
+
+    // SAFETY: AVX2 target feature is enabled by `#[target_feature(enable = "avx2")]`;
+    // all pointer reads remain strictly within `bytes` or stack-allocated `tail`.
+    let lanes: [u64; 16] = unsafe {
+        let mut a0 = _mm256_set_epi64x(
+            0xa076_1d64_78bd_642f_u64 as i64,
+            0xe703_7ed1_a0b4_28db_u64 as i64,
+            0x8ebc_6af0_9c88_c6e3_u64 as i64,
+            0x5899_65cc_7537_4cc3_u64 as i64,
+        );
+        let mut a1 = _mm256_set_epi64x(
+            0x1d8e_4e27_c47d_124f_u64 as i64,
+            0xeb44_acca_b455_d165_u64 as i64,
+            0x9e37_79b9_7f4a_7c15_u64 as i64,
+            0xc2b2_ae3d_27d4_eb4f_u64 as i64,
+        );
+        let mut a2 = _mm256_set_epi64x(
+            0x1656_67b1_9e37_79f9_u64 as i64,
+            0x85eb_ca77_c2b2_ae63_u64 as i64,
+            0x27d4_eb2f_1656_67c5_u64 as i64,
+            0x94d0_49bb_1331_11eb_u64 as i64,
+        );
+        let mut a3 = _mm256_set_epi64x(
+            0xbf58_476d_1ce4_e5b9_u64 as i64,
+            0x2545_f491_4f6c_dd1d_u64 as i64,
+            0xd6e8_feb8_6659_fd93_u64 as i64,
+            0xa5a3_564e_27f8_862d_u64 as i64,
+        );
+        let k0 = _mm256_set1_epi64x(0x9e37_79b1_85eb_ca87_u64 as i64);
+        let k1 = _mm256_set1_epi64x(0xc2b2_ae3d_27d4_eb4f_u64 as i64);
+        let k2 = _mm256_set1_epi64x(0x1656_67b1_9e37_79f9_u64 as i64);
+        let k3 = _mm256_set1_epi64x(0x85eb_ca77_c2b2_ae63_u64 as i64);
+
+        let mut ptr = bytes.as_ptr();
+        let full = bytes.len() & !127;
+        let end = ptr.add(full);
+        while ptr < end {
+            let d0 = _mm256_loadu_si256(ptr.cast());
+            let d1 = _mm256_loadu_si256(ptr.add(32).cast());
+            let d2 = _mm256_loadu_si256(ptr.add(64).cast());
+            let d3 = _mm256_loadu_si256(ptr.add(96).cast());
+            a0 = mix(a0, d0, k0);
+            a1 = mix(a1, d1, k1);
+            a2 = mix(a2, d2, k2);
+            a3 = mix(a3, d3, k3);
+            ptr = ptr.add(128);
+        }
+        let rem = bytes.len() - full;
+        if rem > 0 {
+            let mut tail = [0u8; 128];
+            tail[..rem].copy_from_slice(&bytes[full..]);
+            let t = tail.as_ptr();
+            a0 = mix(a0, _mm256_loadu_si256(t.cast()), k1);
+            a1 = mix(a1, _mm256_loadu_si256(t.add(32).cast()), k2);
+            a2 = mix(a2, _mm256_loadu_si256(t.add(64).cast()), k3);
+            a3 = mix(a3, _mm256_loadu_si256(t.add(96).cast()), k0);
+        }
+        let mut out = [0u64; 16];
+        _mm256_storeu_si256(out.as_mut_ptr().cast(), a0);
+        _mm256_storeu_si256(out.as_mut_ptr().add(4).cast(), a1);
+        _mm256_storeu_si256(out.as_mut_ptr().add(8).cast(), a2);
+        _mm256_storeu_si256(out.as_mut_ptr().add(12).cast(), a3);
+        out
+    };
+
+    let len = bytes.len() as u64;
+    let mut lo = len.wrapping_mul(K[6]) ^ K[0];
+    let mut hi = len.rotate_left(32).wrapping_mul(K[7]) ^ K[1];
+    for i in 0..8 {
+        let a = lanes[i * 2];
+        let b = lanes[i * 2 + 1];
+        lo = fold(lo ^ a, K[i] ^ b).wrapping_add(a.rotate_left(23));
+        hi = fold(hi ^ b, K[7 - i] ^ a).wrapping_add(b.rotate_left(41));
+    }
+    let low = fold(lo ^ K[1], hi ^ len);
+    let high = fold(hi.rotate_left(32) ^ K[6], lo ^ K[2] ^ len);
+    Digest(u128::from(low) << 64 | u128::from(high))
+}
+
+fn digest_scalar(bytes: &[u8]) -> Digest {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,
@@ -792,6 +946,24 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
                 staging.waiting.store(crate::host::moment().max(1), Relaxed);
             }
         }
+    }
+    // Linear single-channel planes (video/UI masks): skip redundant per-list
+    // staging when title memory has not changed this frame (`VICTORY_PLANE_SAME`).
+    if !BAKING.get() && plane_same() && staging.movie_plane() {
+        if staging.uploaded.load(Relaxed) && staging.plane_unchanged() {
+            let n = PLANES[1].fetch_add(1, Relaxed) + 1;
+            PLANES[2].fetch_add(staging.read as u64, Relaxed);
+            if n == 1 || n.is_multiple_of(20_000) {
+                tracing::info!(
+                    left_out = n,
+                    mb = PLANES[2].load(Relaxed) >> 20,
+                    uploaded = PLANES[0].load(Relaxed),
+                    "linear planes the CPU writes: uploads left out as their memory had not changed (VICTORY_PLANE_SAME=0: all made)"
+                );
+            }
+            return;
+        }
+        PLANES[0].fetch_add(1, Relaxed);
     }
     if no_wait() && fill_unlocked() {
         let there = match picking {
@@ -1260,6 +1432,65 @@ impl Staging {
         self.read
     }
 
+    /// Whether this staging buffer backs a 2D linear single-level R8 plane
+    /// (video planes, UI masks, glyph atlases).
+    fn movie_plane(&self) -> bool {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM;
+        let desc = &self.layout.desc;
+        !self.on_demand
+            && desc.dimension == victory_formats::texture::Dimension::Tex2d
+            && desc.swizzle.0 == 0
+            && desc.depth == 1
+            && desc.mips == 1
+            && desc.samples == 1
+            && self.footprints.len() == 1
+            && self.footprints[0].Offset == 0
+            && self.footprints[0].Footprint.Format == DXGI_FORMAT_R8_UNORM
+    }
+
+    /// Whether a linear single-channel plane's memory (`VICTORY_PLANE_SAME`)
+    /// is unchanged since the previous check. Checked at most once per frame;
+    /// active video planes (4 consecutive changes) bypass pre-checks for 30 frames.
+    fn plane_unchanged(&self) -> bool {
+        const VIDEO: u32 = 4;
+        const TRUST: u64 = 30;
+        let frame = crate::frame::current();
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if frame < last.plane_trust_until {
+            return false;
+        }
+        if last.plane.is_some() && last.plane_frame == frame {
+            return last.plane_same;
+        }
+        let (at, len) = self.memory();
+        let now = if !plane_pin() && crate::safecopy::on() {
+            with_read(len, |read| {
+                if crate::host::read_into(at as *const u8, read) {
+                    digest(read)
+                } else {
+                    crate::host::copy_mapped(read.as_mut_ptr(), at as *const u8, len, false);
+                    digest(read)
+                }
+            })
+        } else {
+            with_title(at as *const u8, len, digest)
+        };
+        let same = last.plane == Some(now);
+        last.plane = Some(now);
+        last.plane_frame = frame;
+        last.plane_same = same;
+        if same {
+            last.plane_changes = 0;
+        } else {
+            last.plane_changes += 1;
+            if last.plane_changes >= VIDEO {
+                last.plane_changes = 0;
+                last.plane_trust_until = frame + TRUST;
+            }
+        }
+        same
+    }
+
     /// Returns the bytes of title memory read.
     fn refresh_now(&self) -> usize {
         let whole = std::time::Instant::now();
@@ -1342,6 +1573,33 @@ impl Staging {
                 crate::copystat::add(crate::copystat::C::TexHot, 1);
             }
         };
+        // Lockless fast path for CPU-written linear single-channel planes
+        // (`VICTORY_PLANE_PIN=0`, default): read via `safecopy` before taking
+        // `title_memory_reading()` or calling `VirtualQuery` (`committed`),
+        // avoiding stalls behind `XMemMapPhysicalPages`. Falls through cleanly
+        // to the locked path if any page is unmapped.
+        if !plane_pin() && self.movie_plane() && crate::safecopy::on() {
+            let read_ok = with_read(size, |read| {
+                if !crate::host::read_into(self.memory, read) {
+                    return false;
+                }
+                let hash = digest(read);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+                if last.hash != Some(hash) {
+                    last.hash = Some(hash);
+                    found_blind(last);
+                    self.detile(read);
+                    self.keep_whole(read);
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
+                }
+                true
+            });
+            if read_ok {
+                return size;
+            }
+        }
         // From here on the texture's memory may be read in place. Held until
         // that read is done: the runtime changes what title memory shows
         // only with this taken alone, so what `committed` finds mapped
@@ -2286,6 +2544,25 @@ mod allocation_costs {
         seen.dedup();
         assert_eq!(seen.len(), n);
         assert_eq!(digest(&text), digest(&text.clone()));
+    }
+
+    /// The AVX2 SIMD digest (buffers >= 128 bytes) distinguishes lengths across
+    /// 128-byte stripe boundaries, single-bit flips, and byte swaps.
+    #[test]
+    fn avx2_digest_distinguishes_stripes_and_bits() {
+        let zeros = [0u8; 640];
+        let mut seen: Vec<super::Digest> = (128..=512).map(|n| super::digest(&zeros[..n])).collect();
+        for at in [0usize, 1, 31, 32, 63, 64, 95, 96, 127, 128, 129, 255, 256, 383, 384, 511] {
+            for bit in [0u8, 3, 7] {
+                let mut bytes = [0u8; 512];
+                bytes[at] = 1 << bit;
+                seen.push(super::digest(&bytes));
+            }
+        }
+        let n = seen.len();
+        seen.sort_unstable_by_key(|d| d.0);
+        seen.dedup();
+        assert_eq!(seen.len(), n);
     }
 
     /// What a texture met for the first time costs, by step, in

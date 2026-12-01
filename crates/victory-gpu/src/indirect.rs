@@ -299,11 +299,14 @@ pub(crate) fn amd(device: &ID3D12Device) -> bool {
 /// Whether a record that does not fit in what is left of its list's budget
 /// takes the rest, so that every record after it runs empty too
 /// (`VICTORY_INDIRECT_REST=0`: it takes nothing, and the next one that fits
-/// runs). A list whose budget one garbage record empties loses all its later
-/// draws, and which record that is may differ from frame to frame. The frame
-/// line says how many records a frame are refused.
+/// runs). Default `0` on Wine so one bad indirect record does not zero all
+/// later draws in a list (fixing outdoor flicker); `=1` restores prior behavior.
 fn rest() -> u32 {
-    u32::from(std::env::var("VICTORY_INDIRECT_REST").map_or(true, |v| v != "0"))
+    static REST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *REST.get_or_init(|| match std::env::var("VICTORY_INDIRECT_REST") {
+        Ok(v) => u32::from(v.trim() != "0"),
+        Err(_) => u32::from(!crate::switch::on_wine_runtime()),
+    })
 }
 
 /// Whether an indirect mesh record uses its first count alone as `(x, 1, 1)`

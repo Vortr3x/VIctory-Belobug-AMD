@@ -13,6 +13,213 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+/// Bound dynamic raw views to their host buffer (`VICTORY_RAW_VIEW_CLAMP=0`
+/// restores unclamped view creation). Default ON.
+fn raw_view_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_VIEW_CLAMP").is_none_or(|v| v != "0"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RawRange {
+    first: u64,
+    elements: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cut {
+    Past = 0,
+    Length = 1,
+    Short = 2,
+    Unaligned = 3,
+}
+
+fn raw_range(size: u64, offset: u64, len: u64) -> (Option<RawRange>, Option<Cut>) {
+    let words = size / 4;
+    if !offset.is_multiple_of(16) {
+        return (None, Some(Cut::Unaligned));
+    }
+    let asked = offset / 4;
+    if asked >= words {
+        return (None, Some(Cut::Past));
+    }
+    let avail = words - asked;
+    let want = (len / 4).max(1);
+    let elements = want.min(avail).min(u64::from(u32::MAX));
+    let cut = if elements < want {
+        Some(Cut::Length)
+    } else if len < 4 {
+        Some(Cut::Short)
+    } else {
+        None
+    };
+    (Some(RawRange { first: asked, elements: elements as u32 }), cut)
+}
+
+// Since launch, in Cut order: past the end, shortened, sub-dword, unaligned.
+static RAW_SRV_CUTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static RAW_UAV_CUTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn raw_view_range(
+    buffer: &ID3D12Resource,
+    offset: u64,
+    len: u64,
+    counts: &[std::sync::atomic::AtomicU64; 4],
+) -> Option<RawRange> {
+    if !raw_view_clamp() {
+        return Some(RawRange {
+            first: offset / 4,
+            elements: (len / 4).clamp(1, u64::from(u32::MAX)) as u32,
+        });
+    }
+    // SAFETY: `buffer` is a live resource.
+    let size = unsafe { buffer.GetDesc() }.Width;
+    let (range, cut) = raw_range(size, offset, len);
+    if let Some(cut) = cut {
+        counts[cut as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    range
+}
+
+/// Compact `u64` bitmask backing [`HostHeap::dynamic`] / [`HostHeap::release`]
+/// (64 slots per word = 32 KiB for 262,144 dynamic slots: L1-resident and
+/// word-parallel via `trailing_zeros()` / `trailing_ones()` instead of linear
+/// `Vec<bool>` scanning under `HostHeap::next`).
+struct DynamicBits {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl DynamicBits {
+    fn new(len: usize) -> Self {
+        Self { words: vec![0u64; len.div_ceil(64)], len }
+    }
+
+    /// Finds the first contiguous run of `n` free (`0`) bits in `[lo, hi)`.
+    fn find_in(&self, lo: usize, hi: usize, n: usize) -> Option<usize> {
+        if hi <= lo || hi - lo < n {
+            return None;
+        }
+        if n == 1 {
+            let mut i = lo;
+            while i < hi {
+                let w_idx = i >> 6;
+                let bit = i & 63;
+                let end_bit = (hi - (w_idx << 6)).min(64);
+                let mask = if end_bit == 64 { u64::MAX } else { (1u64 << end_bit) - 1 } & !((1u64 << bit) - 1);
+                let free = !self.words[w_idx] & mask;
+                if free != 0 {
+                    return Some((w_idx << 6) + free.trailing_zeros() as usize);
+                }
+                i = (w_idx + 1) << 6;
+            }
+            return None;
+        }
+        let mut run = 0usize;
+        let mut i = lo;
+        while i < hi {
+            let w_idx = i >> 6;
+            let bit = i & 63;
+            let end_bit = (hi - (w_idx << 6)).min(64);
+            let avail = end_bit - bit;
+            let word = self.words[w_idx];
+            if bit == 0 && avail == 64 {
+                if word == 0 {
+                    run += 64;
+                    if run >= n {
+                        return Some(i + 64 - run);
+                    }
+                    i += 64;
+                    continue;
+                }
+                if word == u64::MAX {
+                    run = 0;
+                    i += 64;
+                    continue;
+                }
+            }
+            let mut b = bit;
+            while b < end_bit {
+                let shifted = word >> b;
+                let rem = end_bit - b;
+                if shifted & 1 == 0 {
+                    let zeros = (shifted.trailing_zeros() as usize).min(rem);
+                    run += zeros;
+                    if run >= n {
+                        return Some((w_idx << 6) + b + zeros - run);
+                    }
+                    b += zeros;
+                } else {
+                    let ones = (shifted.trailing_ones() as usize).min(rem);
+                    run = 0;
+                    b += ones;
+                }
+            }
+            i = (w_idx + 1) << 6;
+        }
+        None
+    }
+
+    fn find_run(&self, cursor: usize, n: usize) -> Option<usize> {
+        if n == 0 || n > self.len {
+            return None;
+        }
+        if let Some(at) = self.find_in(cursor, self.len, n) {
+            return Some(at);
+        }
+        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(self.len);
+        self.find_in(0, second_end, n)
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn occupied(&self, index: usize) -> Option<bool> {
+        if index >= self.len {
+            return None;
+        }
+        let word = *self.words.get(index >> 6)?;
+        Some(word & (1u64 << (index & 63)) != 0)
+    }
+
+    fn set_range(&mut self, first: usize, n: usize) {
+        let mut i = first;
+        let end = first + n;
+        while i < end {
+            let w = i >> 6;
+            let bit = i & 63;
+            let take = (64 - bit).min(end - i);
+            let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit };
+            self.words[w] |= mask;
+            i += take;
+        }
+    }
+
+    /// Clears `first..end`, invokes `on_clear(slot)` for each previously-set
+    /// bit, and returns how many slots were previously taken.
+    fn clear_range_each(&mut self, first: usize, end: usize, mut on_clear: impl FnMut(usize)) -> u32 {
+        let mut given = 0u32;
+        let mut i = first;
+        while i < end {
+            let w = i >> 6;
+            let bit = i & 63;
+            let take = (64 - bit).min(end - i);
+            let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit };
+            let mut set = self.words[w] & mask;
+            if set != 0 {
+                self.words[w] &= !mask;
+                given += set.count_ones();
+                let base = w << 6;
+                while set != 0 {
+                    let b = set.trailing_zeros() as usize;
+                    on_clear(base + b);
+                    set &= set - 1;
+                }
+            }
+            i += take;
+        }
+        given
+    }
+}
+
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
 /// 5 ms of a frame, timeline thin-6).
@@ -172,7 +379,7 @@ pub(crate) struct HostHeap {
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    next: Mutex<(u32, DynamicBits)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -1442,7 +1649,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.occupied((index - host.count) as usize);
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -1750,7 +1957,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            next: Mutex::new((0, vec![false; extra as usize])),
+            next: Mutex::new((0, DynamicBits::new(extra as usize))),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -1872,27 +2079,8 @@ impl HostHeap {
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
-        // Search from `next` on, then from the start (extending past cursor by
-        // n - 1 so contiguous runs crossing the cursor are not missed).
-        let cursor = *next as usize;
         let end = self.dynamic as usize;
-        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { usize::MAX } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        let found = if enough { taken.find_run(*next as usize, n) } else { None };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -1909,7 +2097,7 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
+        taken.set_range(first, n);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)
@@ -2783,15 +2971,11 @@ impl HostHeap {
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let mut given = 0u32;
-            for (offset, taken) in slots.iter_mut().enumerate() {
-                if *taken {
-                    *taken = false;
-                    given += 1;
-                    self.keep(first + offset as u32, None);
-                }
-            }
+        if (at as usize) < end {
+            let base = self.count;
+            let given = guard.1.clear_range_each(at as usize, end, |slot| {
+                self.keep(base + slot as u32, None);
+            });
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         }
@@ -2942,15 +3126,18 @@ impl HostHeap {
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        let Some(range) = raw_view_range(buffer, offset, len, &RAW_SRV_CUTS) else {
+            self.null_raw_at(index);
+            return;
+        };
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                 Buffer: D3D12_BUFFER_SRV {
-                    FirstElement: offset / 4,
-                    NumElements: elements,
+                    FirstElement: range.first,
+                    NumElements: range.elements,
                     StructureByteStride: 0,
                     Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                 },
@@ -2982,14 +3169,17 @@ impl HostHeap {
     /// reaching whatever the host placed after the buffer.
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        let Some(range) = raw_view_range(buffer, offset, len, &RAW_UAV_CUTS) else {
+            self.null_raw_uav_at(index);
+            return;
+        };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                 Buffer: D3D12_BUFFER_UAV {
-                    FirstElement: offset / 4,
-                    NumElements: elements,
+                    FirstElement: range.first,
+                    NumElements: range.elements,
                     StructureByteStride: 0,
                     CounterOffsetInBytes: 0,
                     Flags: D3D12_BUFFER_UAV_FLAG_RAW,
@@ -3823,6 +4013,55 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
 /// these that could not be moved there (null).
 pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Raw twins placed directly at their own 4-byte dword via [`twin_exact`]
+/// instead of binding NULL (since launch).
+pub(crate) static TWIN_EXACT_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether raw twins of buffer views that do not begin on 16 bytes start at
+/// the view's own 4-byte dword instead of binding NULL (`VICTORY_TWIN_EXACT=0`
+/// restores prior NULL/move_raw behavior; default ON on Wine/RADV where AMD
+/// hardware & vkd3d-proton support 4-byte-aligned raw buffers, fixing the
+/// 241-452/frame NULL twins that zeroed `InstanceCulling:CS_Tree_BatchCull`).
+fn twin_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_TWIN_EXACT") {
+        Some(v) => v != "0",
+        None => crate::switch::on_wine_runtime(),
+    })
+}
+
+/// Adjusts a `(first_dword, dword_count, byte_offset)` raw twin window to
+/// start directly at the view's own 4-byte dword when `by > 0` is 4-byte
+/// aligned and leaves at least 1 dword.
+fn twin_exact_window(first: u64, count: u32, by: u32) -> Option<(u64, u32)> {
+    if by == 0 || !by.is_multiple_of(4) {
+        return None;
+    }
+    let shift = by / 4;
+    let elements = count.checked_sub(shift)?;
+    (elements > 0).then_some((first + u64::from(shift), elements))
+}
+
+const MOVE_RAW_UNKNOWN: u8 = 0;
+const MOVE_RAW_SUPPORTED: u8 = 1;
+const MOVE_RAW_UNSUPPORTED: u8 = 2;
+static MOVE_RAW_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(MOVE_RAW_UNKNOWN);
+
+fn try_move_raw_cached(twin: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if MOVE_RAW_STATE.load(Relaxed) == MOVE_RAW_UNSUPPORTED {
+        return false;
+    }
+    if !staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) {
+        return false;
+    }
+    let ok = move_raw(twin, start, bytes, by);
+    if MOVE_RAW_STATE.load(Relaxed) == MOVE_RAW_UNKNOWN {
+        MOVE_RAW_STATE.store(if ok { MOVE_RAW_SUPPORTED } else { MOVE_RAW_UNSUPPORTED }, Relaxed);
+    }
+    ok
+}
+
 /// Moves the raw view at `at`, a slot of our heaps the card does not see,
 /// which shows `bytes` from `start` on (GPU address), `by` bytes on: for a
 /// twin whose view begins between two multiples of 16, where the host makes
@@ -3960,6 +4199,16 @@ fn buffer_srv(
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
+            let exact = (by > 0 && twin_exact())
+                .then(|| twin_exact_window(first, count, by))
+                .flatten();
+            let (first, count, by) = match exact {
+                Some((exact_first, exact_count)) => {
+                    TWIN_EXACT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    (exact_first, exact_count, 0)
+                }
+                None => (first, count, by),
+            };
             desc.Format = DXGI_FORMAT_R32_TYPELESS;
             desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
                 FirstElement: first,
@@ -3973,7 +4222,7 @@ fn buffer_srv(
                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && !try_move_raw_cached(twin, start, count.saturating_mul(4), by) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -4083,6 +4332,16 @@ fn buffer_uav(
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
+            let exact = (by > 0 && twin_exact())
+                .then(|| twin_exact_window(first, count, by))
+                .flatten();
+            let (first, count, by) = match exact {
+                Some((exact_first, exact_count)) => {
+                    TWIN_EXACT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    (exact_first, exact_count, 0)
+                }
+                None => (first, count, by),
+            };
             desc.Format = DXGI_FORMAT_R32_TYPELESS;
             desc.Anonymous.Buffer = D3D12_BUFFER_UAV {
                 FirstElement: first,
@@ -4097,7 +4356,7 @@ fn buffer_uav(
                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && !try_move_raw_cached(twin, start, count.saturating_mul(4), by) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -5429,6 +5688,46 @@ mod tests {
         assert_eq!(twin_window(none, 1, 3, 24, false, 4096), Some((4, 20, 8)));
         assert_eq!(twin_window(u32s, 1, 10, 0, false, 4096), Some((0, 11, 4)));
         assert_eq!(twin_window(u32s, 1, 10, 0, false, 4), None);
+
+        // `twin_exact_window` shifts 4-byte-aligned offsets directly to their own dword.
+        assert_eq!(twin_exact_window(4, 20, 8), Some((6, 18)));
+        assert_eq!(twin_exact_window(0, 11, 4), Some((1, 10)));
+        assert_eq!(twin_exact_window(0, 11, 2), None); // sub-dword rejected
+        assert_eq!(twin_exact_window(0, 1, 4), None); // zero-element underflow rejected
+    }
+
+    #[test]
+    fn dynamic_bits_allocate_wrap_and_clear_exact_runs() {
+        let mut bits = DynamicBits::new(200);
+        // Single-slot allocations across word boundaries.
+        bits.set_range(0, 64);
+        assert_eq!(bits.find_run(0, 1), Some(64));
+        assert_eq!(bits.find_run(0, 70), Some(64));
+        bits.set_range(64, 70);
+        assert_eq!(bits.find_run(134, 66), Some(134));
+        assert_eq!(bits.find_run(134, 67), None);
+        // Clear a middle hole and verify wrap-around search finds it.
+        let mut cleared = Vec::new();
+        let given = bits.clear_range_each(60, 70, |slot| cleared.push(slot));
+        assert_eq!(given, 10);
+        assert_eq!(cleared, (60..70).collect::<Vec<_>>());
+        assert_eq!(bits.find_run(150, 10), Some(150));
+        bits.set_range(134, 66);
+        assert_eq!(bits.find_run(150, 10), Some(60));
+        assert_eq!(bits.find_run(150, 11), None);
+        // Re-clearing already-clear bits returns 0.
+        let mut empty = Vec::new();
+        assert_eq!(bits.clear_range_each(60, 70, |slot| empty.push(slot)), 0);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn raw_range_clamps_to_buffer_and_rejects_invalid() {
+        assert_eq!(raw_range(256, 0, 128), (Some(RawRange { first: 0, elements: 32 }), None));
+        assert_eq!(raw_range(256, 16, 512), (Some(RawRange { first: 4, elements: 60 }), Some(Cut::Length)));
+        assert_eq!(raw_range(256, 0, 2), (Some(RawRange { first: 0, elements: 1 }), Some(Cut::Short)));
+        assert_eq!(raw_range(256, 8, 64), (None, Some(Cut::Unaligned)));
+        assert_eq!(raw_range(256, 256, 64), (None, Some(Cut::Past)));
     }
 
     /// What a slot is made as is made beside the heap and copied in whole: the

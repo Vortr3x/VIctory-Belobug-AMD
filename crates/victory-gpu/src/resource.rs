@@ -1312,16 +1312,23 @@ fn video_memory_state() -> Option<(u64, u64)> {
 
 /// Pure policy for [`over_cap`]: how many largest mips of a streamed placed 2D
 /// texture to skip.
-/// - Leaves UI, HUD, splash/loading screens, fonts, non-power-of-two textures,
-///   short mip chains (`< 5` mips), and uncompressed / render-target-aliased
-///   formats (`R9G9B9E5`, `RGBA8`, LUTs) at 100% native resolution (`0`).
-/// - Downscales only 4x4 block-compressed (`BC1`..`BC7`) power-of-two 3D world
-///   textures (`>= 5` mips), adapting to VRAM budget tier, format role
-///   (`BC4`/`BC5` normals/masks vs color/albedo), original size, and live
-///   effective VRAM pressure so all world textures fit without starving slots.
-/// - `explicit_cap == Some(0)` disables capping; `Some(n)` overrides the cap.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn over_cap_skip(desc: &ResourceDesc, vram_budget: Option<u64>, effective_pct: u64, explicit_cap: Option<u64>) -> u32 {
+    over_cap_skip_with(desc, vram_budget, effective_pct, explicit_cap, false)
+}
+
+/// Pure policy for [`over_cap`]; when `relax` is true (`VICTORY_OVER_CAP_RELAX=1`),
+/// raises the 8 GiB tier caps (`BC4`/`BC5` `256/128 -> 512/256`, `BC1..BC7`
+/// `512/256 -> 1024/512` under moderate pressure) so walls and faces stay sharp
+/// while `PC_HOLES` / `TEXTURES_IN_PC` absorb peaks.
+#[cfg(any(windows, test))]
+fn over_cap_skip_with(
+    desc: &ResourceDesc,
+    vram_budget: Option<u64>,
+    effective_pct: u64,
+    explicit_cap: Option<u64>,
+    relax: bool,
+) -> u32 {
     if explicit_cap == Some(0) {
         return 0;
     }
@@ -1345,10 +1352,20 @@ fn over_cap_skip(desc: &ResourceDesc, vram_budget: Option<u64>, effective_pct: u
             }
         }
         Some(budget) if budget <= 9 << 30 => {
-            // 6–8 GiB tier (e.g. RX 6600 ~6.6 GiB D3D12 budget): keep color
-            // sharp at 512 while trimming BC4/BC5 normals/masks to 256/128
-            // and scaling 1K–4K down before `room()` hits its 90% cutoff.
-            if is_normal_or_mask {
+            // 6–8 GiB tier (e.g. RX 6600 ~6.6 GiB D3D12 budget).
+            if relax {
+                if is_normal_or_mask {
+                    if effective_pct < 82 { 512 } else { 256 }
+                } else if desc.width <= 512 && h <= 512 {
+                    if effective_pct < 88 { 512 } else { 256 }
+                } else {
+                    match effective_pct {
+                        0..80 => 1024,
+                        80..90 => 512,
+                        _ => 256,
+                    }
+                }
+            } else if is_normal_or_mask {
                 if effective_pct < 78 { 256 } else { 128 }
             } else if desc.width <= 512 && h <= 512 {
                 if effective_pct < 85 { 512 } else { 256 }
@@ -1387,6 +1404,18 @@ fn over_cap_skip(desc: &ResourceDesc, vram_budget: Option<u64>, effective_pct: u
     skip
 }
 
+/// Whether the 8 GiB VRAM texture cap is relaxed (`VICTORY_OVER_CAP_RELAX=1`:
+/// BC4/BC5 `512/256`, BC1-BC7 `1024/512`; default ON on Wine when
+/// `VICTORY_PC_HOLES=1`; `=0` restores strict `256/128` and `512/256` caps).
+#[cfg(windows)]
+fn over_cap_relax() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_OVER_CAP_RELAX") {
+        Some(v) => v != "0",
+        None => crate::switch::on_wine_runtime() && crate::pool::holes_first(),
+    })
+}
+
 /// Adaptive per-texture quality cap for streamed placed 2D textures.
 /// `VICTORY_TEXTURE_MAX=0` disables capping; a positive number sets the max
 /// side explicitly for eligible streamed BC world textures.
@@ -1405,7 +1434,7 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
         Some((budget, pct)) => (Some(budget), pct),
         None => (None, 0),
     };
-    over_cap_skip(desc, budget, pct, set)
+    over_cap_skip_with(desc, budget, pct, set, over_cap_relax())
 }
 
 /// The level a host copy begins at for views that start at `first`: one the
@@ -1804,14 +1833,19 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 prefill = Some(found);
             }
         }
+        MADE_IN_PC.set(false);
         let texture = match texture {
             Some(texture) => Some(texture),
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
+        let made_in_pc = MADE_IN_PC.replace(false);
         let Some(texture) = texture else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
+        if made_in_pc {
+            IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).push(this as usize);
+        }
         let twin = twin_texture(&r.desc, &texture);
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
@@ -2430,6 +2464,7 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
+    back_to_card(&all, memory);
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -2442,6 +2477,94 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+}
+
+/// Host copies made in PC/GTT memory while VRAM was full (`VICTORY_TEXTURES_IN_PC`)
+/// are migrated back to VRAM once effective VRAM drops below the room line
+/// (`VICTORY_TEXTURES_BACK=0`: keep them in PC memory). Evicts at most 64 MiB
+/// of idle unreferenced copies per sweep so their next use recreates them in VRAM.
+#[cfg(windows)]
+fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const IDLE_MS: u64 = 2_000;
+    const IDLE_FRAMES: u64 = 4;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_TEXTURES_BACK").map_or(true, |v| v.trim() != "0")) {
+        return;
+    }
+    let Some([budget, used, ..]) = memory else { return };
+    if budget == 0 {
+        return;
+    }
+    let effective = used.saturating_sub(crate::pool::texture_room())
+        + crate::shadow::card_room_kept()
+        + targets_room_kept();
+    let line = budget / 100 * room_percent();
+    let room = back_room(line, effective);
+    if room == 0 {
+        return;
+    }
+    let mut list = std::mem::take(&mut *IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()));
+    if list.is_empty() {
+        return;
+    }
+    let (mut went, mut bytes) = (0u64, 0u64);
+    list.retain(|&at| {
+        if !all.contains(&at) {
+            return false;
+        }
+        if bytes >= room {
+            return true;
+        }
+        // SAFETY: `at` is in `all` (`TEXTURES` lock held by caller): not freed meanwhile.
+        let r = unsafe { &*(at as *const Resource) };
+        let used = r.host.used.load(Relaxed);
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, _)) = made.as_ref() else {
+            return false;
+        };
+        if !in_pc_heap(&host.texture) {
+            return false;
+        }
+        let idle = used != 0
+            && crate::host::long_ago(used, IDLE_MS, IDLE_FRAMES)
+            && !crate::texture::host_wrote(at)
+            && std::sync::Arc::strong_count(host) == 1
+            && crate::host::references(&host.texture) == 1;
+        if !idle {
+            return true;
+        }
+        crate::texture::unstage(at as This);
+        r.host.wanted.store(u32::MAX, Relaxed);
+        r.host.used.store(0, Relaxed);
+        if let Some((host, _)) = made.take() {
+            r.host.gone.store(true, Relaxed);
+            went += 1;
+            bytes += host.bytes;
+            crate::host::retire(host);
+        }
+        false
+    });
+    IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).extend(list);
+    if went > 0 {
+        let n = IN_PC_BACK[0].fetch_add(went, Relaxed) + went;
+        IN_PC_BACK[1].fetch_add(bytes, Relaxed);
+        if n == went || n / 500 != (n - went) / 500 {
+            tracing::info!(
+                so_far = n,
+                mb = IN_PC_BACK[1].load(Relaxed) >> 20,
+                now = went,
+                "textures in PC/GTT memory released to migrate back to VRAM (VICTORY_TEXTURES_BACK=0: keep in PC)"
+            );
+        }
+    }
+}
+
+/// Up to 64 MiB may migrate back from PC memory to VRAM per sweep while below `line`.
+#[cfg(any(windows, test))]
+fn back_room(line: u64, used: u64) -> u64 {
+    const MOST: u64 = 64 << 20;
+    line.saturating_sub(used).min(MOST)
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
@@ -2716,6 +2839,101 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, false).map(|made| made.0)
 }
 
+/// Host copies of textures the title fills, made while the card has no room
+/// for them, go into PC/GTT memory (`VICTORY_TEXTURES_IN_PC=0`: they wait for
+/// VRAM room, as before). Guarded by [`pc_room`] so shared GTT never exceeds
+/// 75% (68% under host memory pressure) on 15.5 GiB zram systems.
+#[cfg(windows)]
+pub(crate) fn textures_in_pc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TEXTURES_IN_PC").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether a texture may spill to PC/GTT memory now (`VICTORY_TEXTURES_IN_PC`):
+/// enforces a strict GTT safety cap (75% normal, 68% under host RAM pressure,
+/// and 0 under critical commit / upload refusal) so 15.5 GiB zram hosts never OOM.
+#[cfg(windows)]
+pub(crate) fn pc_room(memory: Option<[u64; 4]>) -> bool {
+    if !textures_in_pc() || crate::residency::critical_commit() || crate::residency::upload_refused() {
+        return false;
+    }
+    let cap_pct = if crate::residency::pressured() { 68 } else { 75 };
+    memory.is_some_and(|[_, _, budget, used]| {
+        budget > 0 && u128::from(used) * 100 < u128::from(budget) * cap_pct
+    })
+}
+
+#[cfg(windows)]
+thread_local! {
+    static IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The last host texture this thread made went into PC/GTT memory.
+    static MADE_IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Title textures (by address) whose host copy was made in PC/GTT memory
+/// ([`textures_in_pc`]): [`back_to_card`] migrates them back once VRAM has room.
+#[cfg(windows)]
+static IN_PC_LIST: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Since the start: host copies in PC memory released to migrate back to VRAM,
+/// and their bytes.
+#[cfg(windows)]
+pub(crate) static IN_PC_BACK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Textures made in PC/GTT memory since the start: count, bytes.
+#[cfg(windows)]
+pub(crate) static IN_PC_MADE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether `texture` lies in a custom L0 (PC/GTT) heap.
+#[cfg(windows)]
+fn in_pc_heap(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mut props = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: a plain query into a struct of ours.
+    unsafe { texture.GetHeapProperties(Some(&raw mut props), None) }
+        .is_ok_and(|()| props.Type == D3D12_HEAP_TYPE_CUSTOM && props.MemoryPoolPreference == D3D12_MEMORY_POOL_L0)
+}
+
+/// While it lives, the host textures this thread makes for textures the title
+/// fills try free holes in card blocks first (`VICTORY_PC_HOLES=1`) and then
+/// spill to PC/GTT memory (`VICTORY_TEXTURES_IN_PC=1`).
+#[cfg(windows)]
+pub(crate) struct InPc(bool);
+
+#[cfg(windows)]
+impl InPc {
+    pub(crate) fn new() -> Self {
+        Self(IN_PC.replace(true))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for InPc {
+    fn drop(&mut self) {
+        IN_PC.set(self.0);
+    }
+}
+
+#[cfg(windows)]
+fn note_in_pc(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    MADE_IN_PC.set(true);
+    // SAFETY: a plain query of the texture's size.
+    let bytes = unsafe { device.GetResourceAllocationInfo(0, &[texture.GetDesc()]) }.SizeInBytes;
+    let n = IN_PC_MADE[0].fetch_add(1, Relaxed) + 1;
+    IN_PC_MADE[1].fetch_add(bytes, Relaxed);
+    if n == 1 || n.is_multiple_of(1000) {
+        tracing::info!(
+            so_far = n,
+            mb = IN_PC_MADE[1].load(Relaxed) >> 20,
+            "textures made in PC/GTT memory while VRAM was full (VICTORY_TEXTURES_IN_PC=0: wait)"
+        );
+    }
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags.
 #[cfg(windows)]
@@ -2785,9 +3003,19 @@ fn host_texture_as(
         }
         value
     });
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        ..Default::default()
+    let pc = IN_PC.get() && !reserved && fills(desc) && clear_value.is_none() && d.flags & PC_FLAGS == 0;
+    let heap = if pc {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        }
+    } else {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        }
     };
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
@@ -2797,16 +3025,32 @@ fn host_texture_as(
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
         // SAFETY: the description has the host layout, as below.
-        && let Some(t) = unsafe {
-            crate::pool::texture(
-                &host.device,
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
-            )
+        && let Some((t, in_pc)) = unsafe {
+            let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
+            let in_holes = if pc && crate::pool::holes_first() {
+                crate::pool::texture_in_holes(&host.device, (&raw const d).cast(), state)
+            } else {
+                None
+            };
+            match in_holes {
+                Some(t) => Some((t, false)),
+                None if pc => crate::pool::texture_pc(&host.device, (&raw const d).cast(), state).map(|t| (t, true)),
+                None => crate::pool::texture(&host.device, (&raw const d).cast(), state).map(|t| (t, false)),
+            }
         }
     {
+        if in_pc {
+            note_in_pc(&host.device, &t);
+        }
         crate::host::name(&t, || {
-            format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
+            format!(
+                "texture {}x{} f{} flags {:#x} ({})",
+                d.width,
+                d.height,
+                d.format,
+                d.flags,
+                if in_pc { "in a PC block" } else { "in a block" }
+            )
         });
         return Some(t);
     }
@@ -2856,8 +3100,11 @@ fn host_texture_as(
         texture = None;
     }
     if let Some(t) = &texture {
+        if pc {
+            note_in_pc(&host.device, t);
+        }
         crate::host::name(t, || {
-            format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
+            format!("texture {}x{} f{} flags {:#x}{}", d.width, d.height, d.format, d.flags, if pc { " (PC memory)" } else { "" })
         });
     }
     texture
@@ -4931,6 +5178,21 @@ float4 lit() : SV_Target { return 1.0; }
         // Explicit overrides: 0 disables, positive overrides directly.
         assert_eq!(over_cap_skip(&bc7_2k, Some(7 * GIB), 95, Some(0)), 0);
         assert_eq!(over_cap_skip(&bc7_2k, Some(7 * GIB), 95, Some(1024)), 1);
+
+        // Relaxed 8 GiB tier (`VICTORY_OVER_CAP_RELAX=1`): BC4/BC5 512/256, BC1-BC7 1024/512/256.
+        assert_eq!(over_cap_skip_with(&bc7_2k, Some(7 * GIB), 60, None, true), 1); // 2048 -> 1024
+        assert_eq!(over_cap_skip_with(&bc7_2k, Some(7 * GIB), 84, None, true), 2); // 2048 -> 512
+        assert_eq!(over_cap_skip_with(&bc7_2k, Some(7 * GIB), 92, None, true), 3); // 2048 -> 256
+        assert_eq!(over_cap_skip_with(&bc5_1k, Some(7 * GIB), 70, None, true), 1); // 1024 -> 512
+        assert_eq!(over_cap_skip_with(&bc5_1k, Some(7 * GIB), 85, None, true), 2); // 1024 -> 256
+        assert_eq!(over_cap_skip_with(&bc7_512, Some(7 * GIB), 85, None, true), 0); // <=512 stays 512 under 88%
+        assert_eq!(over_cap_skip_with(&bc7_512, Some(7 * GIB), 90, None, true), 1); // 512 -> 256 at >= 88%
+
+        // `back_room` migrates up to 64 MiB while under line, 0 at or over line.
+        assert_eq!(back_room(6 * GIB, 5 * GIB), 64 << 20);
+        assert_eq!(back_room(6 * GIB, 6 * GIB - (10 << 20)), 10 << 20);
+        assert_eq!(back_room(6 * GIB, 6 * GIB), 0);
+        assert_eq!(back_room(6 * GIB, 7 * GIB), 0);
     }
 
     /// A placed texture viewed from a later level has a host copy of that
