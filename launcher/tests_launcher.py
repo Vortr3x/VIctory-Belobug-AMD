@@ -1,0 +1,79 @@
+"""Unit tests for VIctory-Linux Launcher (config, presets, runner, Proton status)."""
+
+from __future__ import annotations
+
+import unittest
+from pathlib import Path
+
+from launcher.config import (
+    ProfileConfig,
+    SystemInfo,
+    build_preset,
+    linux_to_wine_path,
+    wine_to_linux_path,
+)
+from launcher.runner import build_env, build_launch_spec, parse_resolution
+
+
+class LauncherTests(unittest.TestCase):
+    def test_wine_path_round_trip(self) -> None:
+        self.assertEqual(linux_to_wine_path("/mnt/d_drive/GTA 6/game.exe"), r"Z:\mnt\d_drive\GTA 6\game.exe")
+        self.assertEqual(wine_to_linux_path(r"Z:\mnt\d_drive\GTA 6\game.exe"), "/mnt/d_drive/GTA 6/game.exe")
+        self.assertEqual(linux_to_wine_path(r"C:\already\wine.exe"), r"C:\already\wine.exe")
+
+    def test_compute_wait_never_drops_below_5000ms(self) -> None:
+        cfg = ProfileConfig(compute_wait_ms=100, cache_dir="/tmp/v_test_cache", data_dir="/tmp/v_test_data")
+        env = build_env(cfg)
+        self.assertEqual(env["VICTORY_COMPUTE_WAIT_MS"], "5000")
+
+    def test_presets_apply_expected_profiles(self) -> None:
+        sys_info = SystemInfo(monitor_w=2560, monitor_h=1440, has_gamescope=True, vram_mib=8176)
+        base = ProfileConfig(game_exe="/tmp/game.exe", victory_exe="/tmp/victory.exe")
+        paths = {"victory_release": "/tmp/rel/victory.exe", "victory_diag": "/tmp/diag/victory.exe"}
+
+        bal = build_preset("balanced_8g", base, sys_info, paths)
+        self.assertEqual(bal.console_profile, "series-x")
+        self.assertEqual(bal.output_resolution, "1280x720")
+        self.assertTrue(bal.use_gamescope)
+        self.assertEqual((bal.gamescope_out_w, bal.gamescope_out_h), (2560, 1440))
+
+        safe = build_preset("safe_low_vram", base, sys_info, paths)
+        self.assertEqual(safe.console_profile, "series-s")
+        self.assertFalse(safe.port_descriptors)
+
+        diag = build_preset("diagnostics", base, sys_info, paths)
+        self.assertEqual(diag.victory_exe, "/tmp/diag/victory.exe")
+        self.assertTrue(diag.use_diag_build)
+
+    def test_launch_spec_gamescope_and_custom_env_override(self) -> None:
+        cfg = ProfileConfig(
+            game_exe="/tmp/game_scarlett_master.exe",
+            victory_exe="/tmp/victory.exe",
+            cache_dir="/tmp/v_test_cache",
+            data_dir="/tmp/v_test_data",
+            wine_prefix="/tmp/v_test_pfx",
+            proton_path="/tmp/proton",
+            console_profile="series-s",
+            output_resolution="1280x720",
+            use_gamescope=True,
+            gamescope_out_w=2560,
+            gamescope_out_h=1440,
+            gamescope_filter="fsr",
+            gamescope_sharpness=6,
+            use_gamemode=False,
+            custom_env=[
+                {"key": "VICTORY_EARLY_DEPTH", "value": "0", "enabled": True},
+                {"key": "IGNORED_VAR", "value": "1", "enabled": False},
+            ],
+        )
+        spec = build_launch_spec(cfg, action="run")
+        self.assertEqual(spec.env_overrides["VICTORY_EARLY_DEPTH"], "0")
+        self.assertNotIn("IGNORED_VAR", spec.env_overrides)
+        self.assertIn("--console", spec.argv)
+        self.assertIn("series-s", spec.argv)
+        self.assertEqual(parse_resolution("1664x936"), (1664, 936))
+        self.assertEqual(spec.cwd, Path("/tmp/v_test_cache"))
+
+
+if __name__ == "__main__":
+    unittest.main()
