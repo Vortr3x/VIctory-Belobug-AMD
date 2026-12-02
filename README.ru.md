@@ -160,43 +160,95 @@ test_titles = []
 
 ---
 
-## Ручной запуск
+## Прекомпиляция шейдеров и запуск игры (CLI-скрипты)
+
+Помимо `./victory-launcher`, в корне репозитория есть четыре переносимых
+bash-скрипта (`env.sh`, `shaders.sh`, `warm.sh`, `run.sh`), которые сами
+находят `Proton-VIctory-WriteWatch` (или `Proton - Experimental`),
+`WINEPREFIX`, `victory.exe`, локальный ICD патченной Mesa RADV
+(`radeon_icd.x86_64.json`) и дамп игры — и запускаются из `CACHE_DIR`, чтобы
+`vkd3d-proton.cache` никогда не засорял репозиторий.
+
+### 1. Локальные переопределения (`env.local.sh` или `victory.toml`)
+
+Если автоопределение не нашло ваши пути (или нужны свои значения), создайте
+игнорируемый git файл `./env.local.sh` рядом с `env.sh` (либо задайте
+`VICTORY_CONFIG` на внешний `victory.toml`):
 
 ```bash
-export PROTON="$HOME/.local/share/Steam/steamapps/common/Proton - Experimental"
-export WINEPREFIX="$HOME/.local/share/Steam/steamapps/compatdata/<prefix>/pfx"
-export WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=n,b"
-export VICTORY_CONFIG='Z:\path\to\victory.toml'
-
-"$PROTON/files/bin/wine" \
-  ./target/x86_64-pc-windows-msvc/release/victory.exe \
-  run --execute --console series-s \
-  'Z:\path\to\game\game_scarlett_master.exe'
+# ./env.local.sh (в .gitignore — никогда не коммитится)
+GAME_EXE="/path/to/GTAVI/game_scarlett_master.exe"
+CACHE_DIR="/path/to/victory-data/cache"
+DATA_DIR="/path/to/victory-data/data"
+# Опциональные переопределения:
+# PROTON_DIR="$HOME/.local/share/Steam/compatibilitytools.d/Proton-VIctory-WriteWatch"
+# WINEPREFIX="$HOME/.local/share/Steam/steamapps/compatdata/victory_shaders/pfx"
+# MESA_ICD="/path/to/mesa-victory-radv/radeon_icd.x86_64.json"   # 0 — стоковая Mesa
 ```
 
-- `--console series-s` — профиль Series S (облегчённые настройки; под Wine
-  `VICTORY_OUTPUT` по умолчанию равен `1280x720` в нативном масштабе 1.0,
-  можно переопределить, например `VICTORY_OUTPUT=1920x1080`).
-- `--console series-x` — профиль Series X.
-
-На первом запуске слой транслирует шейдеры на лету и собирает пайплайны,
-поэтому картинка может появиться не сразу, а мир — оставаться тёмным
-минуту-другую, пока стримятся текстуры. Это нормально.
-
-### Ускорить первый запуск
+Проверить итоговое окружение и команду без запуска:
 
 ```bash
-# перевести все шейдеры заранее (читает game_dir из victory.toml)
-"$PROTON/files/bin/wine" ./target/x86_64-pc-windows-msvc/release/victory.exe shaders
+./shaders.sh --dry-run
+./warm.sh --dry-run
+./run.sh --dry-run
+```
 
-# собрать пайплайны, которыми реально рисовали прошлые запуски
-"$PROTON/files/bin/wine" ./target/x86_64-pc-windows-msvc/release/victory.exe warm --used
+### 2. Шаг 1 — Предварительная трансляция всех шейдеров (`./shaders.sh`)
+
+Заранее транслирует все консольные шейдеры из `game_dir` в DXIL (`CACHE_DIR/shaders`):
+
+```bash
+./shaders.sh                # все потоки CPU (--jobs $(nproc))
+./shaders.sh --jobs 6       # задать число воркеров вручную
+```
+
+### 3. Шаг 2 — Запись и прогрев кэша пайплайнов PSO (`./warm.sh`)
+
+Чтобы убрать фризы компиляции PSO на первых запусках, запишите фактически
+используемые игрой пайплайны и предкомпилируйте их в `host-pipelines.bin` и
+`vkd3d-proton.cache`:
+
+```bash
+# Первый короткий запуск с записью книги пайплайнов:
+PIPELINE_BOOK=1 ./run.sh    # включает VICTORY_PIPELINE_BOOK=1
+
+# Затем офлайн-сборка всех записанных PSO (по умолчанию nproc*2/3 потоков для 6C/6T):
+./warm.sh                   # запускает `victory.exe warm --used`
+# Или прогреть все известные пайплайны целиком:
+./warm.sh --all
 ```
 
 Библиотека пайплайнов D3D12 (`CreatePipelineLibrary`, инициализируемая с
 `(null, 0)`) работает под Wine / vkd3d-proton и загружает с диска 2 600+
-скомпилированных PSO вместе с `vkd3d-proton.cache`. Не удаляй эти кэши без
-причины.
+скомпилированных PSO из `host-pipelines.bin` вместе с `vkd3d-proton.cache`.
+Не удаляй эти кэши без причины.
+
+### 4. Шаг 3 — Запуск игры (`./run.sh`)
+
+```bash
+# Автоматически выбирает --console series-s при <=16 GiB RAM / <=9 GiB VRAM
+# (для Tier-2 Unified Memory) и --console series-x на системах с большим объёмом памяти:
+./run.sh
+
+# Примеры переопределений:
+CONSOLE=series-x ./run.sh                        # Принудительно профиль Series X
+OUTPUT=1920x1080 ./run.sh                        # Переопределить VICTORY_OUTPUT
+GAMESCOPE=1 GAMESCOPE_OUT_W=2560 GAMESCOPE_OUT_H=1440 ./run.sh  # Апскейл Gamescope FSR
+MANGOHUD=1 GAMEMODE=1 ./run.sh                   # MangoHud + GameMode
+UM=0 ./run.sh                                    # Принудительно путь Wave-4 (VICTORY_UM=0)
+DIAG=1 ./run.sh                                  # Запустить сборку diag
+./run.sh -- -RayTracing                          # Передать доп. аргументы самой игре
+```
+
+На первом запуске без прогретого кэша слой транслирует шейдеры на лету и
+собирает пайплайны, поэтому картинка может появиться не сразу, а мир —
+оставаться тёмным минуту-другую, пока стримятся текстуры. Это нормально.
+
+*(Для полностью ручного запуска задай `PROTON`, `WINEPREFIX`,
+`WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=n,b"`, `GLIBC_TUNABLES=glibc.pthread.rseq=0`
+и `VICTORY_CONFIG='Z:\path\to\victory.toml'`, затем запусти
+`"$PROTON/files/bin/wine" ./target/x86_64-pc-windows-msvc/release/victory.exe run --execute --console series-s 'Z:\path\to\game_scarlett_master.exe'`.)*
 
 ---
 

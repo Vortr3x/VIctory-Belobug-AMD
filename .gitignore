@@ -13,6 +13,7 @@
 /smth/
 # Local configuration (contains paths to YOUR files)
 /victory.toml
+/env.local.sh
 
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/

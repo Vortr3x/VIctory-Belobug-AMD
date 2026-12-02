@@ -159,42 +159,96 @@ What the launcher handles automatically:
 
 ---
 
-## Manual running
+## Shader Precompilation & Game Launch Guide (CLI Scripts)
+
+Alongside `./victory-launcher`, the repository provides four portable bash
+scripts (`env.sh`, `shaders.sh`, `warm.sh`, `run.sh`) that auto-detect
+`Proton-VIctory-WriteWatch` (or `Proton - Experimental`), `WINEPREFIX`,
+`victory.exe`, your local patched Mesa RADV ICD (`radeon_icd.x86_64.json`),
+and your game dump — running from `CACHE_DIR` so `vkd3d-proton.cache` never
+pollutes the repository root.
+
+### 1. Optional local overrides (`env.local.sh` or `victory.toml`)
+
+If auto-detection doesn't find your paths (or you want custom defaults), create
+a gitignored `./env.local.sh` next to `env.sh` (or point `VICTORY_CONFIG` to
+your external `victory.toml`):
 
 ```bash
-export PROTON="$HOME/.local/share/Steam/steamapps/common/Proton - Experimental"
-export WINEPREFIX="$HOME/.local/share/Steam/steamapps/compatdata/<prefix>/pfx"
-export WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=n,b"
-export VICTORY_CONFIG='Z:\path\to\victory.toml'
-
-"$PROTON/files/bin/wine" \
-  ./target/x86_64-pc-windows-msvc/release/victory.exe \
-  run --execute --console series-s \
-  'Z:\path\to\game\game_scarlett_master.exe'
+# ./env.local.sh (gitignored — never committed)
+GAME_EXE="/path/to/GTAVI/game_scarlett_master.exe"
+CACHE_DIR="/path/to/victory-data/cache"
+DATA_DIR="/path/to/victory-data/data"
+# Optional overrides:
+# PROTON_DIR="$HOME/.local/share/Steam/compatibilitytools.d/Proton-VIctory-WriteWatch"
+# WINEPREFIX="$HOME/.local/share/Steam/steamapps/compatdata/victory_shaders/pfx"
+# MESA_ICD="/path/to/mesa-victory-radv/radeon_icd.x86_64.json"   # set 0 for stock Mesa
 ```
 
-- `--console series-s` — Series S profile (lighter defaults; under Wine
-  `VICTORY_OUTPUT` defaults to `1280x720` at native 1.0 render scale unless
-  overridden, e.g. `VICTORY_OUTPUT=1920x1080`).
-- `--console series-x` — Series X profile.
-
-On the first run the layer translates shaders on demand and builds pipelines,
-so the picture may take a while to appear and the world can stay dark for a
-minute or two while textures stream. That is expected.
-
-### Make the first run faster
+Inspect the exact resolved environment and command without launching:
 
 ```bash
-# translate every shader ahead of time (reads game_dir from victory.toml)
-"$PROTON/files/bin/wine" ./target/x86_64-pc-windows-msvc/release/victory.exe shaders
+./shaders.sh --dry-run
+./warm.sh --dry-run
+./run.sh --dry-run
+```
 
-# build the pipelines earlier runs actually drew with
-"$PROTON/files/bin/wine" ./target/x86_64-pc-windows-msvc/release/victory.exe warm --used
+### 2. Step 1 — Pre-translate all title shaders (`./shaders.sh`)
+
+Translates every console shader in `game_dir` to DXIL ahead of time (`CACHE_DIR/shaders`):
+
+```bash
+./shaders.sh                # uses all CPU threads (--jobs $(nproc))
+./shaders.sh --jobs 6       # override worker count
+```
+
+### 3. Step 2 — Record & warm the host PSO cache (`./warm.sh`)
+
+To eliminate first-run shader/PSO compile hitches, record the pipelines the
+game actually binds and pre-compile them into `host-pipelines.bin` and
+`vkd3d-proton.cache`:
+
+```bash
+# First short play session with pipeline book recording enabled:
+PIPELINE_BOOK=1 ./run.sh    # sets VICTORY_PIPELINE_BOOK=1
+
+# Then pre-compile every recorded PSO offline (defaults to nproc*2/3 jobs for 6C/6T safety):
+./warm.sh                   # runs `victory.exe warm --used`
+# Or warm every known pipeline regardless of previous runs:
+./warm.sh --all
 ```
 
 The D3D12 pipeline library (`CreatePipelineLibrary` initialized with `(null, 0)`)
 works under Wine / vkd3d-proton and reloads 2,600+ compiled PSOs directly from
-disk alongside `vkd3d-proton.cache`. Do not delete either cache without a reason.
+`host-pipelines.bin` alongside `vkd3d-proton.cache`. Do not delete either cache
+without a reason.
+
+### 4. Step 3 — Launch the game (`./run.sh`)
+
+```bash
+# Auto-selects --console series-s on <=16 GiB RAM / <=9 GiB VRAM (unlocking Tier-2 UM),
+# or --console series-x on higher-memory systems:
+./run.sh
+
+# Common override examples:
+CONSOLE=series-x ./run.sh                        # Force Series X profile
+OUTPUT=1920x1080 ./run.sh                        # Override VICTORY_OUTPUT resolution
+GAMESCOPE=1 GAMESCOPE_OUT_W=2560 GAMESCOPE_OUT_H=1440 ./run.sh  # Gamescope FSR upscale
+MANGOHUD=1 GAMEMODE=1 ./run.sh                   # MangoHud + GameMode
+UM=0 ./run.sh                                    # Force Wave-4 path (VICTORY_UM=0)
+DIAG=1 ./run.sh                                  # Launch diagnostics build
+./run.sh -- -RayTracing                          # Forward extra arguments to the title
+```
+
+On the very first run without pre-warmed caches, the layer translates shaders
+on demand and builds pipelines, so the picture may take a while to appear and
+the world can stay dark for a minute or two while textures stream. That is
+expected.
+
+*(Prefer manual invocation? Set `PROTON`, `WINEPREFIX`,
+`WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=n,b"`, `GLIBC_TUNABLES=glibc.pthread.rseq=0`,
+and `VICTORY_CONFIG='Z:\path\to\victory.toml'`, then run
+`"$PROTON/files/bin/wine" ./target/x86_64-pc-windows-msvc/release/victory.exe run --execute --console series-s 'Z:\path\to\game_scarlett_master.exe'`.)*
 
 ---
 
