@@ -35,23 +35,31 @@
 ## Требования
 
 - Linux x86_64 с Mesa RADV (или другим Vulkan-драйвером); желательны `ntsync` и
-  поддержка `PAGEMAP_SCAN` / `userfaultfd` в ядре.
+  поддержка `PAGEMAP_SCAN` / `userfaultfd` в ядре. Опциональный локальный ICD
+  патченной Mesa `26.3.1` RADV (`VK_DRIVER_FILES` с `RADV_LAZY_L2_WRITEBACK=1` +
+  `VkMemoryAliasInfoRADV`) автоматически включает **Tier-2 Unified Memory**
+  (`VICTORY_UM=auto`) с сохранением полного 8 GiB ReBAR.
 - GPU с D3D12/Vulkan, Shader Model 6.6 и mesh shaders.
 - CPU с AVX2.
-- Wine 11 / Proton Experimental и **vkd3d-proton master** (стоковый 3.2.0 из
-  Proton Experimental падает на шести compute-пайплайнах игры; см.
-  [vkd3d-proton](#vkd3d-proton)).
+- Wine 11 / Proton Experimental и **Release `-O3` vkd3d-proton master**
+  (`136fcd0`+, собранный с `-march=x86-64-v2 -mbmi -mbmi2 -mlzcnt -mno-avx`;
+  стоковый 3.2.0 из Proton Experimental падает на шести compute-пайплайнах
+  игры — см. [vkd3d-proton](#vkd3d-proton)).
 - Опционально, но крайне рекомендуется: **[proton-writewatch-fast](https://github.com/Vortr3x/proton-writewatch-fast)**
-  (патч `ntdll.so`, ускоряющий `GetWriteWatch` под Proton в ~60–80×).
+  v3 (патч `ntdll.so` W1/W2/W3 + RB-tree `wineserver`, снижающий нагрузку
+  `wineserver` в 20× и ускоряющий `VirtualProtect` в ~4×).
 - RAM: комфортно от 16 GiB; VRAM: комфортно от 8 GiB (на 4–8 GiB автоматически
-  работает адаптивное ограничение мипов текстур; на 12+ GiB автоматически
-  открывается полное качество и увеличенные бюджеты буферов/таргетов).
+  работают адаптивное ограничение мипов, дыры текстур в RAM хоста и
+  `--console series-s` Unified Memory; на 12+ GiB автоматически открывается
+  полное качество и увеличенные бюджеты буферов/таргетов).
 - Rust (версия закреплена в `rust-toolchain.toml`), `cargo-xwin` и таргет
   `x86_64-pc-windows-msvc`.
 
-Опорная конфигурация разработки: Intel i5-9600KF, 16 GiB RAM, AMD RX 6600
-(8 GiB, Mesa RADV), Proton Experimental 11 + `proton-writewatch-fast`,
-vkd3d-proton master (`71cae09`). Это ориентир, а не требование.
+Опорная конфигурация разработки: Intel i5-9600KF (6C/6T), 15.5 GiB RAM (zram),
+AMD RX 6600 (8 GiB ReBAR ON, локальный ICD Mesa `26.3.1` RADV), Proton
+Experimental 11 + `proton-writewatch-fast` v3, Release `-O3` vkd3d-proton
+master (`136fcd0`), `GLIBC_TUNABLES=glibc.pthread.rseq=0`. Это ориентир, а не
+требование.
 
 ---
 
@@ -128,20 +136,27 @@ test_titles = []
   `~/.local/share/Steam/compatibilitytools.d/Proton-VIctory-WriteWatch` (не
   трогая стоковый `Proton - Experimental`), ставит или собирает патченный
   [`proton-writewatch-fast`](https://github.com/Vortr3x/proton-writewatch-fast)
-  `ntdll.so`, проверяет его символы и подтягивает `vkd3d-proton` + `dxgi.dll`
-  в Wine-префикс.
+  v3 `ntdll.so` + RB-tree `wineserver` (сохраняя резервную копию
+  `wineserver.bak`), проверяет маркеры и подтягивает **Release `-O3`
+  `vkd3d-proton`** (`build-rel-latest`, пропуская `-O0` debug-сборки) +
+  `dxgi.dll` в Wine-префикс.
 - **Автоопределение:** сам находит CPU/GPU/VRAM, разрешение и герцовку
-  монитора, `ntsync`, `gamescope`/`mangohud`/`gamemode`, `victory.exe`, дамп
-  игры (`game_scarlett_master.exe`), а также папки кэша и сохранений — вручную
-  править `victory.toml` не требуется.
-- **Профили, разрешение и апскейлинг:** готовые пресеты (`8 GiB Balanced`,
-  `8 GiB Max FPS`, `12+ GiB High`, `Series S Compat`, `Diagnostics`), профиль
-  консоли (`series-x` / `series-s`), выходное разрешение, внутренний масштаб
-  рендера, FidelityFX / `VICTORY_FSR_4K` и **Gamescope** FSR/NIS с резкостью,
-  VRR и лимитом FPS.
-- **Переменные окружения и телеметрия:** переключатели всех волн оптимизаций
-  (Wave 1–3), таблица произвольных переменных `KEY=VALUE`, предпросмотр/копия
-  команды запуска и живой лог с разбором FPS / времени кадра / числа draw calls.
+  монитора, `ntsync`, `gamescope`/`mangohud`/`gamemode`, локальный ICD
+  патченной Mesa RADV (`mesa-victory-radv/radeon_icd.x86_64.json` →
+  `VK_DRIVER_FILES`), `victory.exe`, дамп игры (`GTAVI` / `GTA 6` →
+  `game_scarlett_master.exe`), а также папки кэша и сохранений — вручную править
+  `victory.toml` не требуется.
+- **Профили, разрешение и апскейлинг:** готовые пресеты (`8 GiB Balanced` и
+  `8 GiB Max FPS` по умолчанию используют `--console series-s` для работы
+  Unified Memory на 16 GiB RAM из коробки; `12+ GiB High` использует `series-x`;
+  `Safe Mode`; `Diagnostics`), выходное разрешение, внутренний масштаб рендера,
+  FidelityFX / `VICTORY_FSR_4K` и **Gamescope** FSR/NIS с резкостью, VRR и
+  лимитом FPS.
+- **Переменные окружения и телеметрия:** выставляет
+  `GLIBC_TUNABLES=glibc.pthread.rseq=0`, `VICTORY_UM=auto` и дефолты Wave 1–4
+  (`VICTORY_INDIRECT_REST=0`, `VICTORY_AMBIENT_AIR=1.5`, `VICTORY_DUAL_SOURCE=1`,
+  `VICTORY_TWIN_EXACT=1`), таблицу произвольных `KEY=VALUE`, предпросмотр
+  команды запуска и живую телеметрию FPS / времени кадра / числа draw calls.
 
 ---
 
@@ -192,8 +207,11 @@ compute-пайплайнах игры. Они отвечают за GPU-кулл
 без них мир почти пустой: видны колёса и пара пропсов, остальная геометрия
 вообще не сабмитится.
 
-Нужен более новый билд. Проверено на vkd3d-proton master, коммит `71cae09`
-(2026-11-25), build `71cae091b06571e`.
+Нужен более новый **Release (`-O3`)** билд. Проверено на vkd3d-proton master,
+коммит `136fcd0` (и ранее `71cae09`). Всегда собирай MinGW-w64 с
+`--buildtype=release` и `-mno-avx` (флаг `-march=x86-64-v3` в MinGW GCC
+генерирует выровненные `vmovdqa ymm` на 16-байтном стеке Windows — GCC PR 54412;
+никогда не ставь неоптимизированный `-O0` debug-билд).
 
 Сборка и установка (сначала сохрани оригиналы как `*.orig`):
 
@@ -201,23 +219,26 @@ compute-пайплайнах игры. Они отвечают за GPU-кулл
 git clone --depth 1 --recurse-submodules --shallow-submodules \
   https://github.com/HansKristian-Work/vkd3d-proton.git
 cd vkd3d-proton
-meson setup --cross-file build-win64.txt build
-ninja -C build
-x86_64-w64-mingw32-strip build/libs/d3d12/d3d12.dll \
-  build/libs/d3d12core/d3d12core.dll
+meson setup --cross-file build-win64.txt --buildtype=release \
+  -Dc_args="-march=x86-64-v2 -mbmi -mbmi2 -mlzcnt -mno-avx" \
+  -Dcpp_args="-march=x86-64-v2 -mbmi -mbmi2 -mlzcnt -mno-avx" \
+  build-rel-latest
+ninja -C build-rel-latest
+x86_64-w64-mingw32-strip build-rel-latest/libs/d3d12/d3d12.dll \
+  build-rel-latest/libs/d3d12core/d3d12core.dll
 
 # копия Proton (для новых префиксов)
-cp build/libs/d3d12/d3d12.dll build/libs/d3d12core/d3d12core.dll \
+cp build-rel-latest/libs/d3d12/d3d12.dll build-rel-latest/libs/d3d12core/d3d12core.dll \
   "$PROTON/files/lib/wine/vkd3d-proton/x86_64-windows/"
 
 # существующий префикс (Wine грузит именно эти)
-cp build/libs/d3d12/d3d12.dll build/libs/d3d12core/d3d12core.dll \
+cp build-rel-latest/libs/d3d12/d3d12.dll build-rel-latest/libs/d3d12core/d3d12core.dll \
   "$WINEPREFIX/drive_c/windows/system32/"
 ```
 
-Запуск с новым билдом пишет в лог `vkd3d-proton - build: 71cae09...` и не пишет
-`compiler crashed making a pipeline`. Подойдёт и более свежий билд master с
-этим фиксом compute-шейдеров.
+Запуск с новым билдом пишет в лог `vkd3d-proton - build: 136fcd0...` и не пишет
+`compiler crashed making a pipeline`. Подойдёт и более свежий Release-билд
+master с этим фиксом compute-шейдеров.
 
 ---
 
@@ -231,6 +252,17 @@ cp build/libs/d3d12/d3d12.dll build/libs/d3d12core/d3d12core.dll \
 | `VICTORY_PORT_JOURNAL` | `1` | Пропускает лишние сравнения страниц при обновлении write-watch; `=0` выключает |
 | `VICTORY_PORT_GUARD` | `1` | Параллельные shared-lock guard-`VirtualProtect` + `VICTORY_GUARD_HOT=500` + фильтр view-памяти до `GetWriteWatch`; `=0` выключает |
 | `VICTORY_PORT_CONSTANTS` | `0` | Opt-in (`=1`); in-place 32-битная память под Wine не видит записи игры → чёрный мир |
+| `VICTORY_PORT_PRIVATE` | `0` | Opt-in (`=1`); анонимная `MEM_PRIVATE` + `MEM_WRITE_WATCH` userptr-куча `<4 GiB` с обязательной 64-байтной GPU-проверкой (canary) |
+| `VICTORY_UM` | `auto` | Tier-2 Linux Unified Memory (`VkMemoryAliasInfoRADV`): автоактивируется при загрузке патченной Mesa RADV (`VK_DRIVER_FILES`), бесшовно откатывается на Wave 4 на стоковой Mesa или при `--console series-x` с `<10 GiB` GTT (`=1` принудительно, `=0` выкл.) |
+| `VICTORY_UM_VRAM_MB` | `auto` | Переопределяет бюджет paged VRAM для UM в MiB (по умолчанию оставляет `(reached / 2).clamp(3 GiB, 10 GiB)` для текстур хоста → ~4 GiB UM + ~4 GiB хост на RX 6600 8 GiB с ReBAR ON; `VICTORY_PAGES=0` отключает миграцию страниц, `VICTORY_PORT_HEAP=0` отключает high-VA хип) |
+| `VICTORY_DUAL_SOURCE` | `1` | Включает dual-source blending (`SRC1_COLOR` / `SRC1_ALPHA`) для стекла, UI и света; `=0` выключает |
+| `VICTORY_SAMPLER_ORDER` | `1` | Канонизирует порядок сэмплеров в транслированных root signature; `=0` выключает |
+| `VICTORY_TWIN_EXACT` | `1` | Точное сопоставление placed raw-буферов (из `borntofrag34` PR #1; убирает `raw_twins_null` на 98.5%: `241–452 → 5/f`); `=0` выключает |
+| `VICTORY_INDIRECT_REST` | `0` | Отключает resting indirect-буферов под Wine/RADV (`=1` включает обратно) |
+| `VICTORY_AMBIENT_NORMALS` / `VICTORY_AMBIENT_CAMERA` / `VICTORY_AMBIENT_SPECULAR` / `VICTORY_AMBIENT_AIR` | `title` / `title` / `1,0` / `1.5` | Переработка ambient-освещения Wave 4A (`ambient.rs` + `ambient/title.rs`): чинит чёрные глаза, меловую кожу, отсутствующий свет интерьеров и белёсую дымку |
+| `VICTORY_PC_HOLES` / `VICTORY_TEXTURES_IN_PC` / `VICTORY_OVER_CAP_RELAX` | `1` / `1` / `1` | Стек текстур под 8 GiB VRAM: освобождение дыр в RAM, размещение холодных текстур в PC RAM, ослабление mip-cap при запасе VRAM (`VICTORY_POOL_RECLAIM=1`, `VICTORY_RAW_VIEW_CLAMP=1`, `VICTORY_TEXTURE_DIGEST_AVX2=1`, `VICTORY_PLANE_SAME=1`, `VICTORY_PLANE_PIN=0`) |
+| `VICTORY_SEND_AVX2` / `VICTORY_CARD_WINDOWS_DIRECT` / `VICTORY_WC_KEEP_STORES` | `1` / `1` / `1` | Оптимизации shadow copy-prep Wave 4B: AVX2-diff/take, прямые окна `CardCpu::Direct` и сохранение WC-записей |
+| `VICTORY_FAULT_ASK` / `VICTORY_FAULT_UNLOCKED` / `VICTORY_GUARDS_LEAN` / `VICTORY_WATCH_FAST` / `VICTORY_COMMIT_BACKOFF` | `1` | Оптимизация watch/VEH Wave 4B (`watch/lean.rs`) и backoff по commit headroom (`host.rs`): сводит ожидания на guard-фолтах к `0.00 мс` |
 | `VICTORY_WC_NO_BACK` | `1` | Оставляет GPU-записи write-combined card-буферов на GPU при сохранённом трекинге `pending`; `=0` выключает |
 | `VICTORY_CARD_CPU_HEAP` | `1` | Хранит CPU-зеркало card-буферов в обычном хипе (`Box<[u8]>`) вместо Vulkan GTT BO + O(dirty) `DIRTY_CARDED`; `=0` выключает |
 | `VICTORY_CARD_BATCH` | `1` | Батчит GPU-хэширование/сравнение card-буферов (в ~100× меньше проходов); `=0` выключает |
@@ -313,28 +345,30 @@ Wine, а не в видеокарту:
   read-локов, отдельная таблица `ww_ranges` + `ww_rwlock`, fast-path
   `PAGEMAP_SCAN` без захвата `virtual_rwlock` и буфером `rgns[2048]`).
 
-Замеры на опорной системе (RX 6600 8 GiB, i5-9600KF 6C/6T, 16 GiB RAM,
-Proton Experimental 11 + `proton-writewatch-fast`, нативные 1280×720 в
-210-секундных прогонах на тёплом кэше в `diag`-сборке; `release`-сборка
+Замеры на опорной системе (RX 6600 8 GiB ReBAR ON, i5-9600KF 6C/6T,
+15.5 GiB RAM, нативные 1280×720 на тёплом кэше в `diag`-сборке; `release`-сборка
 работает быстрее без диагностических счётчиков):
 
-| Метрика | Стоковый Proton `ntdll.so` | Волна 1 (`foxhound` + `proton-writewatch-fast`) | Волна 2 (`victory-amd` + `Whiplash` + `x86-64-v3`) | Волна 3A/3B (`fetchguard` + `front_fast` + транслятор v3) |
+| Метрика (`diag`-сборка, 3D-мир) | База (`4ed21e4`, старый стек) | Волна 3A/3B (`fetchguard` + `front_fast` + v3) | Волна 4 + Linux-стек v3 (`ac406fe`, `series-x`) | **Фаза 3 Tier-2 UM (`7851216`, `series-s`, `VICTORY_UM=auto`)** |
 | --- | :---: | :---: | :---: | :---: |
-| `GetWriteWatch` (все потоки / кадр) | 130.2–186.7 мс | 2.0–2.9 мс | ~3.0 мс (0 отклонённых) | **~3.0 мс** (0 отклонённых) |
-| Проходы хэширования / сравнения card | 1 353 / 58 | 14 / 5 | 14 / 5 | **14 / 5** |
-| Создано upload BO за 210 с | — | 8 435 (5 460 MB) | 1 864 (2 625 MB) | **1 864** (в 4.5× меньше Волны 1) |
-| Занято Shared GPU памяти (GTT) | — | 4 279 MB | 3 660 MB (−619 MB) | **3 660 MB** |
-| Живые хост-текстуры (VRAM) | — | 3 507 MB | 3 012 MB (−495 MB) | **3 012 MB** (учтён `resting_bytes`) |
-| Таблица уникальных дескрипторов | — | 20 MB | 10 MB (в 2× меньше) | **10 MB** |
-| `Copies prep` на тяжёлом 3D-кадре | — | — | ~230–310 MB | **178–255 MB (`39.6–76.9 мс`)** |
-| **Пик / тяжёлая 3D-сцена (`diag`)** | 3.3–5.1 fps | 7.4 fps пик | 9.4 fps пик (5.80 медиана) | **11.0 fps пик (`91.3 мс`)** (Волна 3A); **6.5 fps** при 2 660 draws (Волна 3B v3) |
-| Транслятор шейдеров и GPU VALU-тесты | v2 | v2 | v2 | **v3 (`Early-Z`, линк 32 KiB Mesh+PS, 34/34 VALU-теста на RX 6600)** |
-| Кэш шейдеров / PSO на диске | 0 | 2 669+ | 2 669+ | **2 938 трансляций v3 (`host-pipelines.bin` 912 КБ)** |
-| Краши / ошибки GPU / отклонённые PSO | 0 | 0 | 0 | **0 / 0 / 0** |
+| Нагрузка CPU `wineserver` | 44.2% | 44.2% | **2.0%** (−95%) | **<1%** |
+| `GetWriteWatch` (все потоки / кадр) | 3.5 мс (186 мс сток Proton) | ~3.0 мс | ~3.6 мс | **0.1–0.2 мс (`0` грязных стр.)** |
+| `VirtualProtect` (`changing protections`) | 113.0 мс | ~100 мс | **41.2 мс** (−63.5%) | **1.7–2.9 мс (~50× быстрее!)** |
+| Guard-фолты / ожидание лока | 180/f / 43.4 мс | ~180/f | **0.00/f / 0.00 мс** | **0.00/f / 0.00 мс** |
+| `raw_twins_null` (`VICTORY_TWIN_EXACT=1`) | 241–452/f | 241–452/f | **5.0/f (−98.5%)** | **6.8/f (−98.5%)** |
+| `Copies prep` на 3D-кадр | 260–405 MB | 178–255 MB | 306–505 MB (`63–139 мс`) | **4.2 MB/f (в 62×–96× меньше!)** |
+| `Lists' steps → Refreshes` / `Relay landing` | 141.2 мс / 71.9 мс | ~130 мс / 70 мс | 103.0 мс / 58.5 мс | **4.5–11.2 мс / 0.00 мс!** |
+| Загрузка GPU (`card's clock`) | 40% | ~45% | 50% (p90 66%) | **59–62%** |
+| **Устойчивый 3D FPS (`diag`)** | 4.1–4.8 тяж. / 5.7 мед. | 6.5 тяж. / 11.0 пик (3A) | 5.8–6.3 тяж. (`136fcd0`), 6.8 старт | **10.1–10.6 fps (`94.6–99.2 мс/f` при 1 702 draws)** |
+| VRAM / GTT (`vram_max` / `gtt_max`) | 6.48 / 3.89 GiB | ~6.5 / 3.66 GiB | 6.96 / 5.50 GiB | **6.64 / 6.61 GiB** (`1.68 GiB` UM paged на карте) |
+| Краши / ошибки GPU | 0 / 0 | 0 / 0 | **0 / 0** | **0 / 0** |
 
-Меню и экраны загрузки ограничены по FPS и работают плавно; скорость в 3D-мире
-после патча в основном упирается в оставшиеся вызовы `VirtualProtect` и
-CPU-копии shadow-буферов.
+Меню и экраны загрузки ограничены по FPS и работают плавно. С Tier-2 Unified
+Memory (`VICTORY_UM=auto` на `--console series-s` и локальном ICD Mesa RADV)
+копии shadow-буферов, `VirtualProtect`, guard-фолты и relay-readback падают
+почти до нуля; оставшееся время кадра приходится в основном на сам GPU (~60%
+загрузки) и ~62–66 мс ожидания guard-локов на оставшихся non-UM окнах
+(следующая цель оптимизации).
 
 ---
 
@@ -438,5 +472,10 @@ GPL-3.0-or-later, см. [LICENSE](LICENSE). Единственное исклю�
   CPU-детайлинг `RowRuns`, `VICTORY_DSTORAGE_PRIORITY`, `VICTORY_FRONT_FAST`,
   `VICTORY_GPU_READONLY_SPLIT`, `VICTORY_EARLY_DEPTH` (аппаратный Early-Z) и
   дисциплина `AGENTS.md`/`findings.md`;
+- **borntofrag34** — PR #1 `VICTORY_TWIN_EXACT` (точное сопоставление placed
+  raw-буферов, −98.5% `raw_twins_null`);
+- **VIctory-xmem** — архитектура Tier-2 Linux Unified Memory (`um.rs`,
+  `um/{lazy,residency,cpu_reservation}.rs`, `port_heap.rs`, `xmem/bind.rs`) и
+  патч Mesa RADV `VkMemoryAliasInfoRADV` (`mesa.patch`);
 - **FQY55kai/ZJOU-VICTORY**, **myokex/victory-amd**, **Geckomacabre**,
   **cxy0072019-sketch** и другие — см. историю коммитов.

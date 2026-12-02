@@ -35,23 +35,31 @@ Further reading:
 ## Requirements
 
 - Linux x86_64 with Mesa RADV (or another Vulkan driver); `ntsync` and kernel
-  `PAGEMAP_SCAN` / `userfaultfd` support recommended.
+  `PAGEMAP_SCAN` / `userfaultfd` support recommended. Optional local-ICD patched
+  Mesa `26.3.1` RADV (`VK_DRIVER_FILES` with `RADV_LAZY_L2_WRITEBACK=1` +
+  `VkMemoryAliasInfoRADV`) unlocks zero-copy **Tier-2 Unified Memory**
+  (`VICTORY_UM=auto`) automatically while keeping full 8 GiB ReBAR enabled.
 - GPU with D3D12/Vulkan, Shader Model 6.6, and mesh shaders.
 - CPU with AVX2.
-- Wine 11 / Proton Experimental and **vkd3d-proton master** (stock 3.2.0
-  shipped with Proton Experimental crashes on six of the title's compute
-  pipelines; see [vkd3d-proton](#vkd3d-proton)).
+- Wine 11 / Proton Experimental and **Release `-O3` vkd3d-proton master**
+  (`136fcd0`+, built with `-march=x86-64-v2 -mbmi -mbmi2 -mlzcnt -mno-avx`;
+  stock 3.2.0 shipped with Proton Experimental crashes on six of the title's
+  compute pipelines — see [vkd3d-proton](#vkd3d-proton)).
 - Optional but strongly recommended: **[proton-writewatch-fast](https://github.com/Vortr3x/proton-writewatch-fast)**
-  (`ntdll.so` patch for ~60–80× faster `GetWriteWatch` under Proton).
+  v3 (`ntdll.so` W1/W2/W3 write-watch + RB-tree `wineserver`, cutting
+  `wineserver` CPU 20× and `VirtualProtect` ~4×).
 - RAM: 16 GiB or more; VRAM: 8 GiB or more comfortable (4–8 GiB GPUs use
-  adaptive texture mip caps automatically; 12+ GiB GPUs unlock full quality
-  and larger target/buffer budgets automatically).
+  adaptive texture mip caps, host-RAM texture holes, and `--console series-s`
+  Unified Memory automatically; 12+ GiB GPUs unlock full quality and larger
+  target/buffer budgets automatically).
 - Rust (toolchain pinned in `rust-toolchain.toml`), `cargo-xwin`, and the
   `x86_64-pc-windows-msvc` target.
 
-Reference development setup: Intel i5-9600KF, 16 GiB RAM, AMD RX 6600 (8 GiB,
-Mesa RADV), Proton Experimental 11 + `proton-writewatch-fast`, vkd3d-proton
-master (`71cae09`). This is a reference point, not a requirement.
+Reference development setup: Intel i5-9600KF (6C/6T), 15.5 GiB RAM (zram),
+AMD RX 6600 (8 GiB ReBAR ON, local-ICD Mesa `26.3.1` RADV), Proton
+Experimental 11 + `proton-writewatch-fast` v3, Release `-O3` vkd3d-proton
+master (`136fcd0`), `GLIBC_TUNABLES=glibc.pthread.rseq=0`. This is a reference
+point, not a requirement.
 
 ---
 
@@ -129,20 +137,25 @@ What the launcher handles automatically:
   `~/.local/share/Steam/compatibilitytools.d/Proton-VIctory-WriteWatch` (leaving
   stock `Proton - Experimental` untouched), installs/builds the patched
   [`proton-writewatch-fast`](https://github.com/Vortr3x/proton-writewatch-fast)
-  `ntdll.so`, verifies its symbols, and deploys `vkd3d-proton` + `dxgi.dll`
-  into the Wine prefix.
+  v3 `ntdll.so` + RB-tree `wineserver` (backing up `wineserver.bak`), verifies
+  markers, and deploys **Release `-O3` `vkd3d-proton`** (`build-rel-latest`,
+  skipping `-O0` debug builds) + `dxgi.dll` into the Wine prefix.
 - **Auto-detection:** finds CPU/GPU/VRAM, monitor resolution & refresh rate,
-  `ntsync`, `gamescope`/`mangohud`/`gamemode`, `victory.exe`, the game dump
-  (`game_scarlett_master.exe`), and existing cache/save folders — no manual
-  `victory.toml` editing required.
-- **Profiles, resolution & upscaling:** built-in presets (`8 GiB Balanced`,
-  `8 GiB Max FPS`, `12+ GiB High`, `Series S Compat`, `Diagnostics`), console
-  profile (`series-x` / `series-s`), output resolution, internal render scale,
-  FidelityFX / `VICTORY_FSR_4K`, and **Gamescope** FSR/NIS upscaling with
-  sharpness, VRR, and FPS limit.
-- **Environment & telemetry:** toggle all Wave 1–3 switches, add custom
-  `KEY=VALUE` variables, inspect/copy the exact launch command, and monitor
-  live parsed FPS / frame-time / draw-count telemetry.
+  `ntsync`, `gamescope`/`mangohud`/`gamemode`, local patched Mesa RADV ICD
+  (`mesa-victory-radv/radeon_icd.x86_64.json` → `VK_DRIVER_FILES`), `victory.exe`,
+  the game dump (`GTAVI` / `GTA 6` → `game_scarlett_master.exe`), and existing
+  cache/save folders — no manual `victory.toml` editing required.
+- **Profiles, resolution & upscaling:** built-in presets (`8 GiB Balanced` and
+  `8 GiB Max FPS` default to `--console series-s` for out-of-the-box Unified
+  Memory on 16 GiB RAM; `12+ GiB High` uses `series-x`; `Safe Mode`;
+  `Diagnostics`), output resolution, internal render scale, FidelityFX /
+  `VICTORY_FSR_4K`, and **Gamescope** FSR/NIS upscaling with sharpness, VRR,
+  and FPS limit.
+- **Environment & telemetry:** exports `GLIBC_TUNABLES=glibc.pthread.rseq=0`,
+  `VICTORY_UM=auto`, and Wave 1–4 defaults (`VICTORY_INDIRECT_REST=0`,
+  `VICTORY_AMBIENT_AIR=1.5`, `VICTORY_DUAL_SOURCE=1`, `VICTORY_TWIN_EXACT=1`),
+  supports custom `KEY=VALUE` overrides, launch-command preview, and live
+  FPS / frame-time / draw-count telemetry.
 
 ---
 
@@ -192,8 +205,11 @@ compute pipelines. They drive GPU culling and indirect draws, so without them
 the world is mostly empty: wheels and a few props render, while the rest of the
 geometry is never submitted.
 
-Use a newer build. Tested with vkd3d-proton master, commit `71cae09`
-(2026-11-25), build `71cae091b06571e`.
+Use a newer **Release (`-O3`)** build. Tested with vkd3d-proton master, commit
+`136fcd0` (and earlier `71cae09`). Always compile MinGW-w64 builds with
+`--buildtype=release` and `-mno-avx` (MinGW GCC `-march=x86-64-v3` emits aligned
+`vmovdqa ymm` spills on Windows' 16-byte stack — GCC PR 54412; never install an
+unoptimized `-O0` debug build).
 
 Build and install (back up the originals as `*.orig` first):
 
@@ -201,23 +217,26 @@ Build and install (back up the originals as `*.orig` first):
 git clone --depth 1 --recurse-submodules --shallow-submodules \
   https://github.com/HansKristian-Work/vkd3d-proton.git
 cd vkd3d-proton
-meson setup --cross-file build-win64.txt build
-ninja -C build
-x86_64-w64-mingw32-strip build/libs/d3d12/d3d12.dll \
-  build/libs/d3d12core/d3d12core.dll
+meson setup --cross-file build-win64.txt --buildtype=release \
+  -Dc_args="-march=x86-64-v2 -mbmi -mbmi2 -mlzcnt -mno-avx" \
+  -Dcpp_args="-march=x86-64-v2 -mbmi -mbmi2 -mlzcnt -mno-avx" \
+  build-rel-latest
+ninja -C build-rel-latest
+x86_64-w64-mingw32-strip build-rel-latest/libs/d3d12/d3d12.dll \
+  build-rel-latest/libs/d3d12core/d3d12core.dll
 
 # Proton's copy (used for new prefixes)
-cp build/libs/d3d12/d3d12.dll build/libs/d3d12core/d3d12core.dll \
+cp build-rel-latest/libs/d3d12/d3d12.dll build-rel-latest/libs/d3d12core/d3d12core.dll \
   "$PROTON/files/lib/wine/vkd3d-proton/x86_64-windows/"
 
 # existing prefix (Wine loads these)
-cp build/libs/d3d12/d3d12.dll build/libs/d3d12core/d3d12core.dll \
+cp build-rel-latest/libs/d3d12/d3d12.dll build-rel-latest/libs/d3d12core/d3d12core.dll \
   "$WINEPREFIX/drive_c/windows/system32/"
 ```
 
-A run with the new build logs `vkd3d-proton - build: 71cae09...` and no
-`compiler crashed making a pipeline`. Any newer master build containing that
-compute-shader fix should work as well.
+A run with the new build logs `vkd3d-proton - build: 136fcd0...` and no
+`compiler crashed making a pipeline`. Any newer Release master build containing
+that compute-shader fix should work as well.
 
 ---
 
@@ -231,6 +250,17 @@ compute-shader fix should work as well.
 | `VICTORY_PORT_JOURNAL` | `1` | Skips redundant page comparisons in write-watch refreshes; `=0` disables |
 | `VICTORY_PORT_GUARD` | `1` | Concurrent shared-lock guard `VirtualProtect` + `VICTORY_GUARD_HOT=500` + view-memory `GetWriteWatch` filter; `=0` disables |
 | `VICTORY_PORT_CONSTANTS` | `0` | Opt-in (`=1`); in-place 32-bit graphics memory misses title writes under Wine → black world |
+| `VICTORY_PORT_PRIVATE` | `0` | Opt-in (`=1`); anonymous `MEM_PRIVATE` + `MEM_WRITE_WATCH` userptr `<4 GiB` heap with mandatory 64-byte live GPU readback canary |
+| `VICTORY_UM` | `auto` | Tier-2 Linux Unified Memory (`VkMemoryAliasInfoRADV`): auto-activates when patched Mesa RADV ICD is loaded (`VK_DRIVER_FILES`), seamlessly falls back to Wave 4 on stock Mesa or on `--console series-x` with `<10 GiB` GTT (`=1` forces, `=0` disables) |
+| `VICTORY_UM_VRAM_MB` | `auto` | Overrides UM paged title VRAM budget in MiB (default keeps `(reached / 2).clamp(3 GiB, 10 GiB)` for host textures → ~4 GiB title + ~4 GiB host on 8 GiB RX 6600 with ReBAR ON; `VICTORY_PAGES=0` disables page migration, `VICTORY_PORT_HEAP=0` disables high-VA heap) |
+| `VICTORY_DUAL_SOURCE` | `1` | Enables dual-source blending (`SRC1_COLOR` / `SRC1_ALPHA`) for crisp glass/UI/lighting; `=0` disables |
+| `VICTORY_SAMPLER_ORDER` | `1` | Canonicalizes static/dynamic sampler table order across translated root signatures; `=0` disables |
+| `VICTORY_TWIN_EXACT` | `1` | Exact placed raw-buffer twin matching (from `borntofrag34` PR #1; cuts `raw_twins_null` by 98.5%: `241–452 → 5/f`); `=0` disables |
+| `VICTORY_INDIRECT_REST` | `0` | Keeps indirect argument buffers un-rested on Wine/RADV (`=1` restores resting) |
+| `VICTORY_AMBIENT_NORMALS` / `VICTORY_AMBIENT_CAMERA` / `VICTORY_AMBIENT_SPECULAR` / `VICTORY_AMBIENT_AIR` | `title` / `title` / `1,0` / `1.5` | Wave-4A ambient lighting overhaul (`ambient.rs` + `ambient/title.rs`): fixes hollow eyes, chalky skin, missing interior bounce, and sunset bloom haze |
+| `VICTORY_PC_HOLES` / `VICTORY_TEXTURES_IN_PC` / `VICTORY_OVER_CAP_RELAX` | `1` / `1` / `1` | 8 GiB texture stack: frees host-RAM texture holes, places cold textures in PC RAM, relaxes mip caps when VRAM has headroom (`VICTORY_POOL_RECLAIM=1`, `VICTORY_RAW_VIEW_CLAMP=1`, `VICTORY_TEXTURE_DIGEST_AVX2=1`, `VICTORY_PLANE_SAME=1`, `VICTORY_PLANE_PIN=0`) |
+| `VICTORY_SEND_AVX2` / `VICTORY_CARD_WINDOWS_DIRECT` / `VICTORY_WC_KEEP_STORES` | `1` / `1` / `1` | Wave-4B shadow copy-prep: AVX2 page diff/take, direct card windows (`CardCpu::Direct`), and WC store retention |
+| `VICTORY_FAULT_ASK` / `VICTORY_FAULT_UNLOCKED` / `VICTORY_GUARDS_LEAN` / `VICTORY_WATCH_FAST` / `VICTORY_COMMIT_BACKOFF` | `1` | Wave-4B watch/VEH optimization (`watch/lean.rs`) + commit-headroom backoff (`host.rs`): eliminates guard-fault lock stalls (`43.4 → 0.00 ms`) |
 | `VICTORY_WC_NO_BACK` | `1` | Keeps write-combined card-buffer GPU writes on the GPU while preserving `pending` safety; `=0` disables |
 | `VICTORY_CARD_CPU_HEAP` | `1` | Keeps card-buffer CPU mirrors in plain host heap (`Box<[u8]>`) instead of Vulkan GTT BOs + O(dirty) `DIRTY_CARDED`; `=0` disables |
 | `VICTORY_CARD_BATCH` | `1` | Batches card-shadow GPU hash/compare dispatches (~100× fewer passes); `=0` disables |
@@ -309,27 +339,29 @@ the GPU:
   nesting, dedicated `ww_ranges` + `ww_rwlock`, lock-decoupled `PAGEMAP_SCAN`
   fast path with `rgns[2048]`).
 
-Measured on the reference setup (RX 6600 8 GiB, i5-9600KF 6C/6T, 16 GiB RAM,
-Proton Experimental 11 + `proton-writewatch-fast`, native 1280×720 in 210 s warm
-`diag` runs; `release` builds run faster without diagnostic counters):
+Measured on the reference setup (RX 6600 8 GiB ReBAR ON, i5-9600KF 6C/6T,
+15.5 GiB RAM, native 1280×720 warm `diag` builds; `release` builds run faster
+without diagnostic counters):
 
-| Metric | Stock Proton `ntdll.so` | Wave 1 (`foxhound` + `proton-writewatch-fast`) | Wave 2 (`victory-amd` + `Whiplash` + `x86-64-v3`) | Wave 3A/3B (`fetchguard` + `front_fast` + translator v3) |
+| Metric (`diag` build, 3D world) | Baseline (`4ed21e4`, stock stack) | Wave 3A/3B (`fetchguard` + `front_fast` + v3) | Wave 4 + Linux Stack v3 (`ac406fe`, `series-x`) | **Phase-3 Tier-2 UM (`7851216`, `series-s`, `VICTORY_UM=auto`)** |
 | --- | :---: | :---: | :---: | :---: |
-| `GetWriteWatch` (all threads / frame) | 130.2–186.7 ms | 2.0–2.9 ms | ~3.0 ms (0 refused) | **~3.0 ms** (0 refused) |
-| Card hash / compare dispatches | 1,353 / 58 | 14 / 5 | 14 / 5 | **14 / 5** |
-| Upload BOs created (210 s) | — | 8,435 (5,460 MB) | 1,864 (2,625 MB) | **1,864** (4.5× fewer than Wave 1) |
-| Shared GPU memory (GTT) in use | — | 4,279 MB | 3,660 MB (−619 MB) | **3,660 MB** |
-| Live host textures VRAM | — | 3,507 MB | 3,012 MB (−495 MB) | **3,012 MB** (`resting_bytes` accounted) |
-| Descriptor views table | — | 20 MB | 10 MB (2× smaller) | **10 MB** |
-| `Copies prep` per heavy 3D frame | — | — | ~230–310 MB | **178–255 MB (`39.6–76.9 ms`)** |
-| **3D peak / heavy scene (`diag`)** | 3.3–5.1 fps | 7.4 fps peak | 9.4 fps peak (5.80 median) | **11.0 fps peak (`91.3 ms`)** (Wave 3A); **6.5 fps** @ 2,660 draws (Wave 3B v3) |
-| Shader translator & GPU VALU suite | v2 | v2 | v2 | **v3 (`Early-Z`, 32 KiB Mesh+PS link, 34/34 RX 6600 VALU tests)** |
-| Pipeline library loaded from disk | 0 | 2,669+ | 2,669+ | **2,938 v3 translations (`host-pipelines.bin` 912 KB)** |
-| Crashes / GPU errors / refused PSOs | 0 | 0 | 0 | **0 / 0 / 0** |
+| `wineserver` CPU | 44.2% | 44.2% | **2.0%** (−95%) | **<1%** |
+| `GetWriteWatch` (all threads / frame) | 3.5 ms (186 ms stock Proton) | ~3.0 ms | ~3.6 ms | **0.1–0.2 ms (`0` dirty pg)** |
+| `VirtualProtect` (`changing protections`) | 113.0 ms | ~100 ms | **41.2 ms** (−63.5%) | **1.7–2.9 ms (~50× faster!)** |
+| Guard faults / fault lock wait | 180/f / 43.4 ms | ~180/f | **0.00/f / 0.00 ms** | **0.00/f / 0.00 ms** |
+| `raw_twins_null` (`VICTORY_TWIN_EXACT=1`) | 241–452/f | 241–452/f | **5.0/f (−98.5%)** | **6.8/f (−98.5%)** |
+| `Copies prep` per 3D frame | 260–405 MB | 178–255 MB | 306–505 MB (`63–139 ms`) | **4.2 MB/f (62×–96× less data!)** |
+| `Lists' steps → Refreshes` / `Relay landing` | 141.2 ms / 71.9 ms | ~130 ms / 70 ms | 103.0 ms / 58.5 ms | **4.5–11.2 ms / 0.00 ms!** |
+| GPU busy % (`card's clock`) | 40% | ~45% | 50% (p90 66%) | **59–62%** |
+| **Sustained 3D FPS (`diag`)** | 4.1–4.8 heavy / 5.7 med | 6.5 heavy / 11.0 peak (3A) | 5.8–6.3 heavy (`136fcd0`), 6.8 opening | **10.1–10.6 fps (`94.6–99.2 ms/f` @ 1,702 draws)** |
+| VRAM / GTT (`vram_max` / `gtt_max`) | 6.48 / 3.89 GiB | ~6.5 / 3.66 GiB | 6.96 / 5.50 GiB | **6.64 / 6.61 GiB** (`1.68 GiB` UM paged on card) |
+| Crashes / GPU errors | 0 / 0 | 0 / 0 | **0 / 0** | **0 / 0** |
 
-Menus and loading screens are frame-capped and run smoothly; in-world speed is
-now primarily limited by remaining guard `VirtualProtect` calls and CPU shadow
-copies.
+Menus and loading screens are frame-capped and run smoothly. With Tier-2 Unified
+Memory (`VICTORY_UM=auto` on `--console series-s` with local-ICD Mesa RADV),
+shadow copies, `VirtualProtect`, guard faults, and relay read-backs drop to
+near zero; remaining frame time is mainly GPU execution (~60% busy) plus
+`~62–66 ms` of non-UM window guard waits (next optimization target).
 
 ---
 
@@ -432,5 +464,10 @@ This fork builds on the work of:
   CPU texture detiling, `VICTORY_DSTORAGE_PRIORITY`, `VICTORY_FRONT_FAST`,
   `VICTORY_GPU_READONLY_SPLIT`, `VICTORY_EARLY_DEPTH` (Hardware Early-Z), and
   agent/findings discipline;
+- **borntofrag34** — PR #1 `VICTORY_TWIN_EXACT` exact placed raw-buffer twin
+  matching (−98.5% `raw_twins_null` stalls);
+- **VIctory-xmem** — Tier-2 Linux Unified Memory (`um.rs`, `um/{lazy,residency,cpu_reservation}.rs`,
+  `port_heap.rs`, `xmem/bind.rs`) and Mesa RADV `VkMemoryAliasInfoRADV`
+  (`mesa.patch`) architecture;
 - **FQY55kai/ZJOU-VICTORY**, **myokex/victory-amd**, **Geckomacabre**,
   **cxy0072019-sketch**, and others — see git history.

@@ -37,6 +37,7 @@ cargo xwin test --no-run --target x86_64-pc-windows-msvc --locked -p victory-gpu
    - Do not enable busy-spin locks (`*_SPIN > 0`) on `<= 8`-thread CPUs.
    - Keep DirectStorage / pipeline helper threads below normal priority (`VICTORY_DSTORAGE_PRIORITY=-1`, `VICTORY_PIPELINE_LOWEST=1`).
    - Do not wipe scratch/upload pools to 0 under moderate host RAM pressure (keep a warm floor to avoid per-second `vkAllocateMemory` storms on RADV).
+10. **MinGW-w64 `vkd3d-proton` build ABI safety (GCC PR 54412):** Always compile MinGW-w64 `vkd3d-proton` Release (`--buildtype=release`) builds with `-march=x86-64-v2 -mbmi -mbmi2 -mlzcnt -mno-avx`. Never use `-march=x86-64-v3` / AVX in MinGW-w64 (`vmovdqa ymm` spills crash on Windows x64's 16-byte stack), and never deploy unoptimized `-O0` debug builds.
 
 ## Engineering & Testing Rules
 
@@ -56,16 +57,18 @@ cargo xwin test --no-run --target x86_64-pc-windows-msvc --locked -p victory-gpu
 
 | Area | Path | Notes |
 |---|---|---|
-| Submit loop, flights, scratch pools, allocators | `crates/victory-gpu/src/host.rs`, `host/fetchguard.rs`, `host/fast.rs` | `SCRATCH_CHUNK=1 MiB`, `VICTORY_FETCH_GUARD`, `VICTORY_FRONT_FAST`, `VICTORY_ALLOCATOR_TRIM`, `VICTORY_CARD_BATCH`, `VICTORY_BURY_ASIDE`, `VICTORY_PRELUDE_POOL` |
+| Submit loop, flights, scratch pools, allocators | `crates/victory-gpu/src/host.rs`, `host/{fetchguard,fast,send}.rs` | `SCRATCH_CHUNK=1 MiB`, `VICTORY_FETCH_GUARD`, `VICTORY_FRONT_FAST`, `VICTORY_ALLOCATOR_TRIM`, `VICTORY_CARD_BATCH`, `VICTORY_BURY_ASIDE`, `VICTORY_PRELUDE_POOL`, `VICTORY_COMMIT_BACKOFF` |
 | Cross-submission `VirtualQuery` cache & card steps | `crates/victory-gpu/src/host/card_steps.rs`, `gpu_ro.rs` | `PERSISTENT_MAPPED`, O(N log N) `LevelIndex`, `VICTORY_GPU_READONLY_SPLIT` (gated on `VICTORY_SEND_CHANGED=1`) |
-| Write-watch, page guards, hole cache | `crates/victory-gpu/src/watch.rs` | `VICTORY_PORT_GUARD`, `VICTORY_HOLES_ONCE=30`, zero-alloc `open_faulted()`, Wine view-memory filter |
-| Buffer shadows, zero-GTT mirrors, AVX2 merge | `crates/victory-gpu/src/shadow.rs` | `CardCpu::Cpu`, `DIRTY_CARDED`, `merge_piece_avx2`, `VICTORY_WC_NO_BACK`, `VICTORY_CARD_WINDOW_IDLE_MS`, `VICTORY_BVH_SIZE_COPY` |
-| Indirect argument clamp & enhanced barriers | `crates/victory-gpu/src/indirect.rs`, `indirect/batch.rs` | `VICTORY_MESH_ONE_DIM=1`, `VICTORY_CLAMP_ENHANCED=1`, Wine `rootstring::make` |
+| Tier-2 Linux Unified Memory & high-VA heap | `crates/victory-gpu/src/um.rs`, `um/{lazy,residency,cpu_reservation}.rs`, `port_heap.rs`, `xmem/bind.rs` | `VICTORY_UM=auto`, `VkMemoryAliasInfoRADV`, dynamic 8 GiB VRAM split (`VICTORY_UM_VRAM_MB`), `<10 GiB` GTT `series-x` safety guard, `VICTORY_PORT_HEAP`, `VICTORY_PAGES` |
+| Write-watch, page guards, hole cache | `crates/victory-gpu/src/watch.rs`, `watch/lean.rs` | `VICTORY_PORT_GUARD`, `VICTORY_HOLES_ONCE=30`, `VICTORY_FAULT_ASK`, `VICTORY_FAULT_UNLOCKED`, `VICTORY_GUARDS_LEAN`, `VICTORY_WATCH_FAST`, zero-alloc `open_faulted()`, Wine view-memory filter |
+| Buffer shadows, zero-GTT mirrors, AVX2 merge | `crates/victory-gpu/src/shadow.rs` | `CardCpu::Cpu`, `CardCpu::Direct` (`VICTORY_CARD_WINDOWS_DIRECT`), `VICTORY_SEND_AVX2`, `VICTORY_WC_KEEP_STORES`, `DIRTY_CARDED`, `merge_piece_avx2`, `VICTORY_WC_NO_BACK`, `VICTORY_CARD_WINDOW_IDLE_MS`, `VICTORY_BVH_SIZE_COPY` |
+| Ambient lighting, dual-source & sampler order | `crates/victory-gpu/src/ambient.rs`, `ambient/title.rs`, `pipeline/{host,sampler_order}.rs` | `VICTORY_AMBIENT_NORMALS`, `VICTORY_AMBIENT_CAMERA`, `VICTORY_AMBIENT_SPECULAR`, `VICTORY_AMBIENT_AIR`, `VICTORY_DUAL_SOURCE`, `VICTORY_SAMPLER_ORDER` |
+| Indirect argument clamp & enhanced barriers | `crates/victory-gpu/src/indirect.rs`, `indirect/batch.rs` | `VICTORY_MESH_ONE_DIM=1`, `VICTORY_CLAMP_ENHANCED=1`, `VICTORY_INDIRECT_REST=0`, Wine `rootstring::make` |
 | Draw recording & root-binding cache | `crates/victory-gpu/src/draw.rs` | `VICTORY_BATCH_EXACT/TRUST`, `VICTORY_CLAMP_FENCED`, `root_val_hit`/`root_consts_hit`, `AddressHash` |
-| Descriptor heaps & placed view canonicalization | `crates/victory-gpu/src/descriptor.rs`, `descriptor/host.rs` | `canonical_placed`, `VICTORY_OWNERLESS_VIEWS`, `VICTORY_PORT_DESCRIPTORS`, `VICTORY_PORT_JOURNAL` |
+| Descriptor heaps, private port & placed views | `crates/victory-gpu/src/descriptor.rs`, `descriptor/host.rs`, `inplace.rs`, `port.rs` | `canonical_placed`, `VICTORY_TWIN_EXACT`, `VICTORY_RAW_VIEW_CLAMP`, `VICTORY_OWNERLESS_VIEWS`, `VICTORY_PORT_DESCRIPTORS`, `VICTORY_PORT_JOURNAL`, `VICTORY_PORT_PRIVATE` (64B GPU canary) |
 | Pipeline workers, library cache, PSO cache | `crates/victory-gpu/src/pipeline.rs`, `pipeline/make.rs`, `pipeline/library.rs`, `shader_cache.rs` | `Pipeline::cached_host`, `VICTORY_LINK_MESH`, `VICTORY_COMPUTE_WAIT_MS`, `VICTORY_LIBRARY_STORE_LATER`, `every_translator_switch_is_keyed`, vkd3d-proton `(null, 0)` fix |
 | Shader translator (v3) & bitcode optimizer | `crates/victory-shader/src/emit/{lower,shader,container,water_tile_slots}.rs`, `emit/bitcode/opt.rs` | `TRANSLATOR_VERSION=3`, `VICTORY_EARLY_DEPTH`, `KeptOutputs` 32 KiB Mesh+PS pruning, `VICTORY_SCALAR_SPLITS`, `VICTORY_WATER_TILE_SLOTS`, RDNA2 VALU/opt pack |
-| Texture residency & stale eviction | `crates/victory-gpu/src/resource.rs`, `pool.rs` | `VICTORY_ROOM_REAL`, `pool::pooled()`, `resting_bytes`, `STALE_GONE`, `take_best_fit` |
+| Texture residency, 8 GiB PC holes & eviction | `crates/victory-gpu/src/resource.rs`, `pool.rs`, `texture.rs` | `VICTORY_ROOM_REAL`, `VICTORY_PC_HOLES`, `VICTORY_TEXTURES_IN_PC`, `VICTORY_OVER_CAP_RELAX`, `VICTORY_POOL_RECLAIM`, `VICTORY_TEXTURE_DIGEST_AVX2`, `pool::pooled()`, `resting_bytes`, `STALE_GONE`, `take_best_fit` |
 | CPU texture detiling & ocean readback | `crates/victory-formats/src/texture.rs` | `RowRuns`, dual-row `copy_body_pair`, `RenderPipeConfig` (`SW_64KB_R_X`) |
 | Loader patches & `clzero` emulation | `crates/victory-loader/src/console_insn.rs`, `resolution.rs` | Coffee Lake `clzero` race/COW fixes, `ASSERT_EXIT`, `VICTORY_NO_WATCHDOG` |
 | HLE memory, files, DirectStorage, DSP audio | `crates/victory-hle/src/modules/{xmem,files,dstorage,dsp,dsp_convolve}.rs` | `VICTORY_MAP_SAME`, `VICTORY_FILE_CACHE`, `VICTORY_DSTORAGE_PRIORITY`, wet convolution audio |
