@@ -21,6 +21,7 @@ from .config import (
     PROTON_PATCH_RAW_URL,
     PROTON_RELEASE_API,
     detect_proton_installations,
+    has_writewatch_fast_markers,
     is_ntdll_writewatch_patched,
     repo_root,
 )
@@ -86,8 +87,12 @@ def check_custom_proton_status(base_proton_override: str = "") -> ProtonStatus:
 
 
 def find_local_patched_ntdll(base_proton: Path | None) -> tuple[Path | None, str]:
-    """Search known local locations for an already-built patched `ntdll.so`."""
+    """Search known local locations for an already-built patched `ntdll.so` (preferring staged-v3-ww-views)."""
     candidates: list[tuple[Path, str]] = [
+        (repo_root().parent / "wine-fast-build/staged-v3-ww-views/ntdll.so", "local wine-fast-build (staged-v3-ww-views)"),
+        (Path("/mnt/d_drive/wine-fast-build/staged-v3-ww-views/ntdll.so"), "local wine-fast-build (staged-v3-ww-views)"),
+        (repo_root().parent / "wine-fast-build/staged-v2/ntdll.so", "local wine-fast-build (staged-v2)"),
+        (repo_root().parent / "wine-fast-build/build-v3-ww-views/dlls/ntdll/ntdll.so", "local wine-fast-build (build-v3-ww-views)"),
         (DATA_DIR / "ntdll-writewatch-fast.so", "launcher cache"),
         (repo_root().parent / "wine-fast-build/build/dlls/ntdll/ntdll.so", "local wine-fast-build"),
         (repo_root().parent / "proton-writewatch-fast/ntdll.so", "local proton-writewatch-fast"),
@@ -101,15 +106,31 @@ def find_local_patched_ntdll(base_proton: Path | None) -> tuple[Path | None, str
         if cand.is_file():
             try:
                 data = cand.read_bytes()
-                if b"ww_rwlock" in data and b"ww_ranges" in data:
+                if has_writewatch_fast_markers(data):
                     return cand, label
             except OSError:
                 pass
     return None, ""
 
 
+def find_local_patched_wineserver() -> tuple[Path | None, str]:
+    """Search known local locations for the patched RB-tree `wineserver` (preferring staged-v3-ww-views)."""
+    candidates: list[tuple[Path, str]] = [
+        (repo_root().parent / "wine-fast-build/staged-v3-ww-views/wineserver", "local wine-fast-build (staged-v3-ww-views RB-tree)"),
+        (Path("/mnt/d_drive/wine-fast-build/staged-v3-ww-views/wineserver"), "local wine-fast-build (staged-v3-ww-views RB-tree)"),
+        (repo_root().parent / "wine-fast-build/staged-v2/wineserver", "local wine-fast-build (staged-v2 RB-tree)"),
+        (repo_root().parent / "wine-fast-build/build-v3-ww-views/server/wineserver", "local wine-fast-build (build-v3-ww-views RB-tree)"),
+    ]
+    for cand, label in candidates:
+        if cand.is_file():
+            return cand, label
+    return None, ""
+
+
 def find_local_patch_file() -> Path | None:
     for cand in [
+        repo_root().parent / "wine-fast-build/staged-v3-ww-views/proton-writewatch-fast-v3-ww-views.patch",
+        Path("/mnt/d_drive/wine-fast-build/staged-v3-ww-views/proton-writewatch-fast-v3-ww-views.patch"),
         repo_root().parent / "proton-writewatch-fast/proton-writewatch-fast.patch",
         repo_root().parent / "wine-fast-build/proton-writewatch-fast.patch",
         DATA_DIR / "proton-writewatch-fast.patch",
@@ -134,7 +155,7 @@ def try_download_prebuilt_ntdll(dest: Path, log: LogFn) -> bool:
                 dl_req = urllib.request.Request(url, headers={"User-Agent": "VIctory-Linux-Launcher/1.0"})
                 with urllib.request.urlopen(dl_req, timeout=60) as dl:
                     raw = dl.read()
-                if b"ww_rwlock" in raw and b"ww_ranges" in raw:
+                if has_writewatch_fast_markers(raw):
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     dest.write_bytes(raw)
                     os.chmod(dest, 0o755)
@@ -232,8 +253,8 @@ def build_ntdll_from_source(dest: Path, log: LogFn) -> bool:
             return False
 
         raw = built.read_bytes()
-        if b"ww_rwlock" not in raw or b"ww_ranges" not in raw:
-            log("[ERROR] Собранный ntdll.so не содержит ожидаемых символов ww_rwlock/ww_ranges.")
+        if not has_writewatch_fast_markers(raw):
+            log("[ERROR] Собранный ntdll.so не содержит ожидаемых символов proton-writewatch-fast.")
             return False
 
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -285,8 +306,8 @@ def install_custom_proton(
             log(f"[ERROR] Указанный ntdll.so не найден: {src_ntdll}")
             return False, custom_dir
         raw = src_ntdll.read_bytes()
-        if b"ww_rwlock" not in raw or b"ww_ranges" not in raw:
-            log("[WARN] Внимание: выбранный ntdll.so не содержит символов ww_rwlock/ww_ranges (возможно, stripped или обычный).")
+        if not has_writewatch_fast_markers(raw):
+            log("[WARN] Внимание: выбранный ntdll.so не содержит маркеров proton-writewatch-fast (возможно, обычный).")
         cached_ntdll.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src_ntdll, cached_ntdll)
         source_label = f"custom file ({src_ntdll})"
@@ -334,6 +355,26 @@ def install_custom_proton(
 
     shutil.copy2(cached_ntdll, target_ntdll)
     os.chmod(target_ntdll, 0o755)
+
+    # Also install staged RB-tree wineserver (backing up stock wineserver.bak) when available.
+    ws_source_label = ""
+    ws_sha256 = ""
+    local_ws, ws_label = find_local_patched_wineserver()
+    if local_ws is not None:
+        target_ws = custom_dir / "files/bin/wineserver"
+        backup_ws = custom_dir / "files/bin/wineserver.bak"
+        if target_ws.is_file() and not backup_ws.is_file():
+            base_ws_bak = base_dir / "files/bin/wineserver.bak"
+            if base_ws_bak.is_file():
+                shutil.copy2(base_ws_bak, backup_ws)
+            else:
+                shutil.copy2(target_ws, backup_ws)
+        shutil.copy2(local_ws, target_ws)
+        os.chmod(target_ws, 0o755)
+        ws_source_label = ws_label
+        ws_sha256 = sha256_file(target_ws)
+        log(f"[Proton] Установлен RB-tree wineserver ({ws_label}, backup: wineserver.bak) ✔")
+
     _write_compatibilitytool_vdf(custom_dir)
 
     meta = {
@@ -343,6 +384,8 @@ def install_custom_proton(
         "source": source_label,
         "ntdll_sha256": sha256_file(target_ntdll),
         "ntdll_size": target_ntdll.stat().st_size,
+        "wineserver_source": ws_source_label,
+        "wineserver_sha256": ws_sha256,
     }
     (custom_dir / ".proton-writewatch-fast.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
@@ -351,13 +394,25 @@ def install_custom_proton(
     return True, custom_dir
 
 
+def _is_vkd3d_debug_build(build_dir: Path) -> bool:
+    """Return True if a meson vkd3d-proton build directory is an unoptimized (-O0 / debug) build."""
+    opts_file = build_dir / "meson-info/intro-buildoptions.json"
+    if not opts_file.is_file():
+        return False
+    try:
+        opts = {o.get("name"): o.get("value") for o in json.loads(opts_file.read_text(encoding="utf-8"))}
+        return opts.get("buildtype") == "debug" or str(opts.get("optimization")) == "0"
+    except Exception:
+        return False
+
+
 def init_or_repair_prefix(
     proton_dir: str,
     prefix_dir: str,
     vkd3d_override_dir: str = "",
     log: LogFn = print,
 ) -> bool:
-    """Initialize Wine prefix via the chosen Proton and ensure vkd3d-proton DLLs are installed."""
+    """Initialize Wine prefix via the chosen Proton and ensure Release vkd3d-proton DLLs are installed."""
     pdir = Path(proton_dir)
     wine = pdir / "files/bin/wine"
     wineserver = pdir / "files/bin/wineserver"
@@ -383,17 +438,24 @@ def init_or_repair_prefix(
         log("[ERROR] Не удалось создать drive_c/windows/system32 в префиксе.")
         return False
 
-    # Find best vkd3d-proton DLLs (custom override -> Proton's bundled vkd3d-proton)
+    # Find best Release (-O3) vkd3d-proton DLLs: prefer build-rel-latest, never install -O0 debug builds.
     dll_sources: list[tuple[Path, Path, str]] = []
     if vkd3d_override_dir:
         vd = Path(vkd3d_override_dir)
-        for d12, core in [
-            (vd / "build/libs/d3d12/d3d12.dll", vd / "build/libs/d3d12core/d3d12core.dll"),
-            (vd / "x64/d3d12.dll", vd / "x64/d3d12core.dll"),
-            (vd / "d3d12.dll", vd / "d3d12core.dll"),
-        ]:
+        candidates: list[tuple[Path, Path, Path | None, str]] = [
+            (vd / "build-rel-latest/libs/d3d12/d3d12.dll", vd / "build-rel-latest/libs/d3d12core/d3d12core.dll", vd / "build-rel-latest", "build-rel-latest"),
+            (vd / "build-rel-71cae09/libs/d3d12/d3d12.dll", vd / "build-rel-71cae09/libs/d3d12core/d3d12core.dll", vd / "build-rel-71cae09", "build-rel-71cae09"),
+            (vd / "libs/d3d12/d3d12.dll", vd / "libs/d3d12core/d3d12core.dll", vd, vd.name),
+            (vd / "x64/d3d12.dll", vd / "x64/d3d12core.dll", None, "x64"),
+            (vd / "d3d12.dll", vd / "d3d12core.dll", None, vd.name),
+            (vd / "build/libs/d3d12/d3d12.dll", vd / "build/libs/d3d12core/d3d12core.dll", vd / "build", "build"),
+        ]
+        for d12, core, bdir, tag in candidates:
             if d12.is_file() and core.is_file():
-                dll_sources.append((d12, core, f"custom vkd3d-proton ({vd})"))
+                if bdir is not None and _is_vkd3d_debug_build(bdir):
+                    log(f"[Prefix] Пропускаю -O0 debug сборку vkd3d-proton ({bdir}).")
+                    continue
+                dll_sources.append((d12, core, f"custom Release vkd3d-proton ({vd}/{tag})"))
                 break
 
     # Bundled Proton vkd3d-proton + dxgi

@@ -145,6 +145,11 @@ def detect_proton_installations() -> tuple[str, list[str], str]:
     return primary_root, [str(p) for p in found], custom_dir
 
 
+def has_writewatch_fast_markers(data: bytes) -> bool:
+    """Return True if an ntdll.so binary carries proton-writewatch-fast markers (stripped or unstripped)."""
+    return (b"ww_rwlock" in data and b"ww_ranges" in data) or b"WINE_WW_VIEWS" in data
+
+
 def is_ntdll_writewatch_patched(proton_dir: str | Path) -> bool:
     """Check whether a Proton directory has proton-writewatch-fast patched into ntdll.so."""
     p = Path(proton_dir)
@@ -161,9 +166,24 @@ def is_ntdll_writewatch_patched(proton_dir: str | Path) -> bool:
             pass
     try:
         data = ntdll.read_bytes()
-        return b"ww_rwlock" in data and b"ww_ranges" in data
+        return has_writewatch_fast_markers(data)
     except OSError:
         return False
+
+
+def detect_mesa_icd() -> str:
+    """Auto-detect local patched Mesa RADV Vulkan ICD JSON (for Unified Memory / RADV_LAZY_L2_WRITEBACK)."""
+    root = repo_root()
+    candidates = [
+        root.parent / "mesa-victory-radv/radeon_icd.x86_64.json",
+        Path("/mnt/d_drive/mesa-victory-radv/radeon_icd.x86_64.json"),
+        Path.home() / "mesa-victory-radv/radeon_icd.x86_64.json",
+        DATA_DIR / "mesa-victory-radv/radeon_icd.x86_64.json",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return ""
 
 
 def detect_system_info() -> SystemInfo:
@@ -248,6 +268,7 @@ def auto_detect_paths() -> dict[str, str]:
         "data_dir": "",
         "wine_prefix": "",
         "vkd3d_dir": "",
+        "mesa_icd": detect_mesa_icd(),
         "fidelityfx_dir": "",
     }
 
@@ -291,7 +312,23 @@ def auto_detect_paths() -> dict[str, str]:
         except OSError:
             pass
 
-    # Search for game_scarlett_master.exe if not yet found
+    # Search known dump directories first (recognizing both GTAVI and "GTA 6"), then scan standard roots.
+    if not detected["game_exe"]:
+        direct_dirs = [
+            root.parent / "GTAVI",
+            root.parent / "GTA 6",
+            Path("/mnt/d_drive/GTAVI"),
+            Path("/mnt/d_drive/GTA 6"),
+        ]
+        for d in direct_dirs:
+            hit = d / "game_scarlett_master.exe"
+            if hit.is_file():
+                if (d / "MicrosoftGame.config").is_file():
+                    detected["game_exe"] = str(hit)
+                    break
+                if not detected["game_exe"]:
+                    detected["game_exe"] = str(hit)
+
     if not detected["game_exe"]:
         search_roots = [
             Path.home() / "Games",
@@ -342,12 +379,18 @@ def auto_detect_paths() -> dict[str, str]:
     if not detected["data_dir"]:
         detected["data_dir"] = str(DATA_DIR / "data")
 
-    # Detect local vkd3d-proton build (if user compiled master)
+    # Detect local vkd3d-proton build (prefer Release -O3 build-rel-latest over legacy build/)
     for cand in [
         root.parent / "vkd3d-proton",
+        Path("/mnt/d_drive/vkd3d-proton"),
         Path.home() / "vkd3d-proton",
     ]:
-        if (cand / "build/libs/d3d12/d3d12.dll").is_file() or (cand / "x64/d3d12.dll").is_file():
+        if (
+            (cand / "build-rel-latest/libs/d3d12/d3d12.dll").is_file()
+            or (cand / "build-rel-71cae09/libs/d3d12/d3d12.dll").is_file()
+            or (cand / "x64/d3d12.dll").is_file()
+            or (cand / "build/libs/d3d12/d3d12.dll").is_file()
+        ):
             detected["vkd3d_dir"] = str(cand)
             break
 
@@ -435,7 +478,16 @@ class ProfileConfig:
     compute_late_wait_ms: int = 400  # VICTORY_COMPUTE_LATE_WAIT_MS
     no_watchdog: bool = True  # VICTORY_NO_WATCHDOG=1
     log_level: str = "info"  # VICTORY_LOG
-    # Wine / Proton / RADV / vkd3d-proton env
+    # Wine / Proton / RADV / vkd3d-proton / Unified Memory env
+    mesa_icd: str = ""  # Path to patched Mesa RADV ICD JSON (empty = auto-detect)
+    use_mesa_icd: bool = True  # Export VK_DRIVER_FILES when patched Mesa RADV ICD is found
+    um_mode: str = "auto"  # VICTORY_UM ("auto" | "1" | "0")
+    glibc_disable_rseq: bool = True  # GLIBC_TUNABLES=glibc.pthread.rseq=0
+    # Wave 4 visual & stability defaults
+    indirect_rest: bool = False  # VICTORY_INDIRECT_REST=0 on Wine
+    ambient_air: str = "1.5"  # VICTORY_AMBIENT_AIR=1.5
+    dual_source: bool = True  # VICTORY_DUAL_SOURCE=1
+    twin_exact: bool = True  # VICTORY_TWIN_EXACT=1
     winedebug: str = "-all"
     winedlloverrides: str = "d3d12,d3d12core,dxgi=n,b"
     vkd3d_config: str = ""
@@ -572,6 +624,12 @@ class LauncherState:
                     profiles=raw.get("profiles", {}),
                 )
                 if state.profiles:
+                    for pdata in state.profiles.values():
+                        saved_exe = str(pdata.get("game_exe", "")).strip()
+                        if (not saved_exe or not Path(saved_exe).is_file()) and detected.get("game_exe"):
+                            pdata["game_exe"] = detected["game_exe"]
+                        if not str(pdata.get("mesa_icd", "")).strip() and detected.get("mesa_icd"):
+                            pdata["mesa_icd"] = detected["mesa_icd"]
                     return state
             except Exception:
                 pass
@@ -589,6 +647,7 @@ class LauncherState:
                 else (sys_info.base_proton_paths[0] if sys_info.base_proton_paths else sys_info.custom_proton_path)
             ),
             fidelityfx_dir=detected.get("fidelityfx_dir", ""),
+            mesa_icd=detected.get("mesa_icd", ""),
             gamescope_out_w=sys_info.monitor_w,
             gamescope_out_h=sys_info.monitor_h,
         )

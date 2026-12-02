@@ -9,7 +9,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import ProfileConfig, linux_to_wine_path
+from .config import ProfileConfig, detect_mesa_icd, linux_to_wine_path
 
 
 @dataclass
@@ -46,6 +46,8 @@ def build_env(cfg: ProfileConfig) -> dict[str, str]:
     env: dict[str, str] = {}
 
     # Wine / Proton core
+    if cfg.glibc_disable_rseq:
+        env["GLIBC_TUNABLES"] = "glibc.pthread.rseq=0"
     if cfg.wine_prefix.strip():
         env["WINEPREFIX"] = str(Path(cfg.wine_prefix).expanduser())
     if cfg.winedebug.strip():
@@ -57,7 +59,11 @@ def build_env(cfg: ProfileConfig) -> dict[str, str]:
     if cfg.proton_no_fsync:
         env["PROTON_NO_FSYNC"] = "1"
 
-    # vkd3d-proton & Mesa RADV
+    # vkd3d-proton & Mesa RADV (local patched Mesa ICD for Unified Memory)
+    if cfg.use_mesa_icd:
+        icd_path = cfg.mesa_icd.strip() or detect_mesa_icd()
+        if icd_path and Path(icd_path).expanduser().is_file():
+            env["VK_DRIVER_FILES"] = str(Path(icd_path).expanduser())
     if cfg.vkd3d_config.strip():
         env["VKD3D_CONFIG"] = cfg.vkd3d_config.strip()
     if cfg.radv_perftest.strip():
@@ -127,6 +133,13 @@ def build_env(cfg: ProfileConfig) -> dict[str, str]:
     env["VICTORY_COMPUTE_WAIT_MS"] = str(max(5000, int(cfg.compute_wait_ms)))
     env["VICTORY_COMPUTE_LATE_WAIT_MS"] = str(max(100, int(cfg.compute_late_wait_ms)))
     env["VICTORY_NO_WATCHDOG"] = "1" if cfg.no_watchdog else "0"
+    # Wave 4 visual/stability defaults & Phase-3 Unified Memory auto-activation
+    env["VICTORY_UM"] = cfg.um_mode.strip() or "auto"
+    env["VICTORY_INDIRECT_REST"] = "1" if cfg.indirect_rest else "0"
+    if cfg.ambient_air.strip():
+        env["VICTORY_AMBIENT_AIR"] = cfg.ambient_air.strip()
+    env["VICTORY_DUAL_SOURCE"] = "1" if cfg.dual_source else "0"
+    env["VICTORY_TWIN_EXACT"] = "1" if cfg.twin_exact else "0"
     if cfg.log_level.strip():
         env["VICTORY_LOG"] = cfg.log_level.strip()
 
