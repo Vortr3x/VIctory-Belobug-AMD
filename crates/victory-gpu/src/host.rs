@@ -2216,6 +2216,24 @@ static MESH_GROUPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// Indirect records that ran empty for want of their list's budget, and the
 /// largest cost of one (told from 2^22 on), likewise.
 static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// The words of a list's budget buffer that are written: the budget, the
+/// clamps' four notes, and the six of [`order_checked`].
+const NOTES: usize = 11;
+/// What the card's check of records clamped for several said
+/// (`crate::indirect::check`, `VICTORY_ORDER_EPOCHS_CHECK=1`).
+static ORDER_CHECKED: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Since the last asking: the records compared, those other than the
+/// title's memory right before their execution, those of them clamped to
+/// nothing; and of the last other one: its place in its buffer, the first
+/// word there and the first word clamped.
+pub(crate) fn order_checked() -> [u64; 6] {
+    let mut all = [0; 6];
+    for (k, n) in ORDER_CHECKED.iter().enumerate() {
+        all[k] = if k < 3 { n.swap(0, Ordering::Relaxed) } else { n.load(Ordering::Relaxed) };
+    }
+    all
+}
 
 /// Whether a list's indirect-work budget lives in the card's own memory
 /// (`VICTORY_INDIRECT_CARD_BUDGET=0` keeps it in memory the CPU maps, as
@@ -8165,7 +8183,19 @@ impl HostList {
                 let (refused, biggest) = (words.add(3).read_volatile(), words.add(4).read_volatile());
                 BUDGET_NOTES[0].fetch_add(u64::from(refused), Ordering::Relaxed);
                 BUDGET_NOTES[1].fetch_max(u64::from(biggest), Ordering::Relaxed);
-                for k in 0..5 {
+                // The check of records clamped for several (`crate::indirect::check`).
+                let checked: [u32; 6] = std::array::from_fn(|k| words.add(5 + k).read_volatile());
+                if checked[0] > 0 {
+                    for (k, n) in checked[..3].iter().enumerate() {
+                        ORDER_CHECKED[k].fetch_add(u64::from(*n), Ordering::Relaxed);
+                    }
+                    if checked[1] > checked[2] {
+                        for (k, n) in checked[3..].iter().enumerate() {
+                            ORDER_CHECKED[3 + k].store(u64::from(*n), Ordering::Relaxed);
+                        }
+                    }
+                }
+                for k in 0..NOTES {
                     words.add(k).write_volatile(0);
                 }
             });
@@ -8200,8 +8230,8 @@ impl HostList {
         };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-            Dest: at + offset,
+        let zeros: [_; NOTES] = std::array::from_fn(|k| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+            Dest: at + 4 * k as u64,
             Value: 0,
         });
         // SAFETY: an open list; the buffer is the list's own and in the
@@ -8241,7 +8271,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+            self.list.CopyBufferRegion(mapped, 4, card, 4, 4 * (NOTES as u64 - 1));
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,

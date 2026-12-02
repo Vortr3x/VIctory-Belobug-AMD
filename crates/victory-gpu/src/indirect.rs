@@ -631,6 +631,109 @@ pub(crate) fn open_batch(
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
 }
 
+/// Diagnostics (`VICTORY_ORDER_EPOCHS_CHECK=1`): whether a record clamped
+/// ahead, in a pass for several, is what a clamp recorded right here would
+/// store. Bounds the record in title memory as [`batch::SOURCE`] does and
+/// notes in the list's budget buffer (words 5..11; `HostList::budget`).
+#[cfg(feature = "diagnostics")]
+const CHECK_SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=3, b0), SRV(t0), SRV(t1), UAV(u0)"
+cbuffer Record : register(b0) {
+    uint kind;
+    uint src_at;
+    uint dst_at;
+};
+ByteAddressBuffer src_args : register(t0);
+ByteAddressBuffer clamped : register(t1);
+RWByteAddressBuffer notes : register(u0);
+static const uint GROUPS = 1u << 20;
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    uint3 asked = src_args.Load3(src_at);
+    uint3 got = clamped.Load3(dst_at);
+    uint3 want = asked;
+    if (kind <= 1) {
+        if (want.x >= 1u << 23) {
+            want.x = 0;
+            want.y = 0;
+        }
+        want.y = min(want.y, (1u << 26) / max(want.x, 1u));
+    } else if (kind == 2) {
+        want = min(want, uint3(want.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
+        if ((want.y != 0 && want.x > GROUPS / want.y) || (want.z != 0 && want.x * want.y > GROUPS / want.z)) {
+            want = uint3(0, 0, 0);
+        }
+    } else {
+        if (want.x > 65535u) {
+            want = uint3(0, 0, 0);
+        }
+        want.y = min(want.y, 1u);
+        want.z = min(want.z, 1u);
+    }
+    uint was;
+    notes.InterlockedAdd(20, 1, was);
+    if (want.x != got.x || want.y != got.y || want.z != got.z) {
+        notes.InterlockedAdd(24, 1, was);
+        bool nothing = got.x == 0 && got.y == 0 && (kind <= 1 ? got.z == want.z : got.z == 0);
+        if (nothing) {
+            notes.InterlockedAdd(28, 1, was);
+        } else {
+            notes.Store3(32, uint3(src_at, asked.x, got.x));
+        }
+    }
+}
+"#;
+
+/// [`CHECK_SOURCE`]'s pipeline.
+#[cfg(feature = "diagnostics")]
+fn check_clamp() -> Option<&'static Clamp> {
+    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    CLAMP
+        .get_or_init(|| {
+            let made = host()
+                .ok_or_else(windows::core::Error::empty)
+                .and_then(|h| make_from(&h.device, CHECK_SOURCE));
+            if let Err(e) = &made {
+                tracing::warn!(error = %e, "no check of records clamped for several (VICTORY_ORDER_EPOCHS_CHECK)");
+            }
+            made.ok()
+        })
+        .as_ref()
+}
+
+/// Records [`CHECK_SOURCE`] in `list`: the record of `kind` at `src` against
+/// the one clamped at `clamped`. Replaces the list's compute root signature
+/// and pipeline. False, with nothing recorded, if it cannot.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn check(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    clamped: (&ID3D12Resource, u64),
+    kind: u32,
+) -> bool {
+    let (Some(c), Some(notes)) = (check_clamp(), list.budget()) else {
+        return false;
+    };
+    let (Ok(src_at), Ok(dst_at)) = (u32::try_from(src.1), u32::try_from(clamped.1)) else {
+        return false;
+    };
+    let constants = [kind, src_at, dst_at];
+    let l: &ID3D12GraphicsCommandList = &list.list;
+    // SAFETY: an open list; our root signature and pipeline; live buffers.
+    unsafe {
+        l.ResourceBarrier(&[uav_barrier()]);
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(&c.pso);
+        l.SetComputeRoot32BitConstants(0, 3, constants.as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, src.0.GetGPUVirtualAddress());
+        l.SetComputeRootShaderResourceView(2, clamped.0.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(3, notes);
+        l.Dispatch(1, 1, 1);
+    }
+    true
+}
+
 /// The batched clamp's root signature and pipeline on `device`, for the
 /// replayer.
 #[cfg(feature = "diagnostics")]
@@ -3283,6 +3386,44 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
             assert_eq!(hits, expected, "every execution runs what it asked for");
         }
+    }
+
+    /// The check of records clamped ahead (`check`): one that is what its
+    /// source holds, one that is not, one clamped to nothing where the
+    /// source asks for groups. The list's next submission takes the notes.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn host_list_checks_records_clamped_ahead() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let Some((source, ptr)) = host.shared_buffer(1024) else {
+            return;
+        };
+        for (i, record) in [[3u32, 1, 1], [4, 1, 1], [0, 0, 0]].into_iter().enumerate() {
+            for (w, word) in record.into_iter().enumerate() {
+                // SAFETY: inside the mapping.
+                unsafe { ptr.cast::<u32>().add(i * 8 + w).write_volatile(word) };
+            }
+        }
+        let _ = crate::host::order_checked();
+        let (mut table, scratch) = open_batch(&list, (1, &source), &[], true).unwrap();
+        let three = table.place(1, 0, 2).unwrap();
+        let none = table.place(1, 64, 2).unwrap();
+        assert!(check(&list, (&source, 0), (&scratch, three), 2));
+        assert!(check(&list, (&source, 32), (&scratch, three), 2));
+        assert!(check(&list, (&source, 0), (&scratch, none), 2));
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+        list.budget().unwrap();
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+        assert_eq!(crate::host::order_checked(), [3, 2, 1, 32, 4, 3]);
     }
 
     /// What clamps of a frame cost on the card one by one and in batches

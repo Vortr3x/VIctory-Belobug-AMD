@@ -253,6 +253,7 @@ master с этим фиксом compute-шейдеров.
 | `VICTORY_PORT_GUARD` | `1` | Параллельные shared-lock guard-`VirtualProtect` + `VICTORY_GUARD_HOT=500` + фильтр view-памяти до `GetWriteWatch`; `=0` выключает |
 | `VICTORY_PORT_CONSTANTS` | `0` | Opt-in (`=1`); in-place 32-битная память под Wine не видит записи игры → чёрный мир |
 | `VICTORY_PORT_PRIVATE` | `0` | Opt-in (`=1`); анонимная `MEM_PRIVATE` + `MEM_WRITE_WATCH` userptr-куча `<4 GiB` с обязательной 64-байтной GPU-проверкой (canary) |
+| `VICTORY_PORT_CONSTANTS_ORDER` / `VICTORY_ORDER_EPOCHS` / `VICTORY_COPIES_FROM_PLACE` | `1` / `1` / `1` | Упорядочивает clamp-проходы in-place indirect-вызовов по эпохам и выполняет GPU-копии из in-place буферов на их месте в командном списке (PR #1; `=0` отключает) |
 | `VICTORY_UM` | `auto` | Tier-2 Linux Unified Memory (`VkMemoryAliasInfoRADV`): автоактивируется при загрузке патченной Mesa RADV (`VK_DRIVER_FILES`), бесшовно откатывается на Wave 4 на стоковой Mesa или при `--console series-x` с `<10 GiB` GTT (`=1` принудительно, `=0` выкл.) |
 | `VICTORY_UM_VRAM_MB` | `auto` | Переопределяет бюджет paged VRAM для UM в MiB (по умолчанию оставляет `(reached / 2).clamp(3 GiB, 10 GiB)` для текстур хоста → ~4 GiB UM + ~4 GiB хост на RX 6600 8 GiB с ReBAR ON; `VICTORY_PAGES=0` отключает миграцию страниц, `VICTORY_PORT_HEAP=0` отключает high-VA хип) |
 | `VICTORY_DUAL_SOURCE` | `1` | Включает dual-source blending (`SRC1_COLOR` / `SRC1_ALPHA`) для стекла, UI и света; `=0` выключает |
@@ -473,7 +474,9 @@ GPL-3.0-or-later, см. [LICENSE](LICENSE). Единственное исклю�
   `VICTORY_GPU_READONLY_SPLIT`, `VICTORY_EARLY_DEPTH` (аппаратный Early-Z) и
   дисциплина `AGENTS.md`/`findings.md`;
 - **borntofrag34** — PR #1 `VICTORY_TWIN_EXACT` (точное сопоставление placed
-  raw-буферов, −98.5% `raw_twins_null`);
+  raw-буферов, −98.5% `raw_twins_null`), `VICTORY_PORT_CONSTANTS_ORDER` /
+  `VICTORY_ORDER_EPOCHS` (упорядоченные эпохи clamp-проходов) и
+  `VICTORY_COPIES_FROM_PLACE` (GPU-копии из in-place буферов);
 - **VIctory-xmem** — архитектура Tier-2 Linux Unified Memory (`um.rs`,
   `um/{lazy,residency,cpu_reservation}.rs`, `port_heap.rs`, `xmem/bind.rs`) и
   патч Mesa RADV `VkMemoryAliasInfoRADV` (`mesa.patch`);

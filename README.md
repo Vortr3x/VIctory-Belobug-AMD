@@ -251,6 +251,7 @@ that compute-shader fix should work as well.
 | `VICTORY_PORT_GUARD` | `1` | Concurrent shared-lock guard `VirtualProtect` + `VICTORY_GUARD_HOT=500` + view-memory `GetWriteWatch` filter; `=0` disables |
 | `VICTORY_PORT_CONSTANTS` | `0` | Opt-in (`=1`); in-place 32-bit graphics memory misses title writes under Wine → black world |
 | `VICTORY_PORT_PRIVATE` | `0` | Opt-in (`=1`); anonymous `MEM_PRIVATE` + `MEM_WRITE_WATCH` userptr `<4 GiB` heap with mandatory 64-byte live GPU readback canary |
+| `VICTORY_PORT_CONSTANTS_ORDER` / `VICTORY_ORDER_EPOCHS` / `VICTORY_COPIES_FROM_PLACE` | `1` / `1` / `1` | Orders in-place indirect clamps into epoch passes across shader writes/waits and runs GPU copies from in-place buffers at their list position (PR #1; `=0` restores prior behavior) |
 | `VICTORY_UM` | `auto` | Tier-2 Linux Unified Memory (`VkMemoryAliasInfoRADV`): auto-activates when patched Mesa RADV ICD is loaded (`VK_DRIVER_FILES`), seamlessly falls back to Wave 4 on stock Mesa or on `--console series-x` with `<10 GiB` GTT (`=1` forces, `=0` disables) |
 | `VICTORY_UM_VRAM_MB` | `auto` | Overrides UM paged title VRAM budget in MiB (default keeps `(reached / 2).clamp(3 GiB, 10 GiB)` for host textures → ~4 GiB title + ~4 GiB host on 8 GiB RX 6600 with ReBAR ON; `VICTORY_PAGES=0` disables page migration, `VICTORY_PORT_HEAP=0` disables high-VA heap) |
 | `VICTORY_DUAL_SOURCE` | `1` | Enables dual-source blending (`SRC1_COLOR` / `SRC1_ALPHA`) for crisp glass/UI/lighting; `=0` disables |
@@ -465,7 +466,9 @@ This fork builds on the work of:
   `VICTORY_GPU_READONLY_SPLIT`, `VICTORY_EARLY_DEPTH` (Hardware Early-Z), and
   agent/findings discipline;
 - **borntofrag34** — PR #1 `VICTORY_TWIN_EXACT` exact placed raw-buffer twin
-  matching (−98.5% `raw_twins_null` stalls);
+  matching (−98.5% `raw_twins_null` stalls), `VICTORY_PORT_CONSTANTS_ORDER` /
+  `VICTORY_ORDER_EPOCHS` epoch-ordered in-place indirect clamp passes, and
+  `VICTORY_COPIES_FROM_PLACE` in-place GPU buffer copies;
 - **VIctory-xmem** — Tier-2 Linux Unified Memory (`um.rs`, `um/{lazy,residency,cpu_reservation}.rs`,
   `port_heap.rs`, `xmem/bind.rs`) and Mesa RADV `VkMemoryAliasInfoRADV`
   (`mesa.patch`) architecture;
