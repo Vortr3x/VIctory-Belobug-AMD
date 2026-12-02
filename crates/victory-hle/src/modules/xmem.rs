@@ -387,6 +387,12 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            if VirtualQueryEx(GetCurrentProcess(), address, &mut info, size_of_val(&info)) != 0
+                && info.RegionSize > 0
+            {
+                victory_gpu::title_memory_freeing(address as usize, info.RegionSize);
+            }
             victory_gpu::title_memory_freed(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
@@ -573,6 +579,23 @@ struct Slice {
     index: usize,
 }
 
+/// Sentinel `section` argument passed to `victory_gpu::title_memory_view` for
+/// un-aliased anonymous `MEM_PRIVATE` mappings (matches `inplace::PRIVATE_SECTION`).
+const PRIVATE_SECTION: usize = 0;
+
+/// How a privately-backed physical-page view was allocated on Wine.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PrivateKind {
+    /// Replaced an exact placeholder in-place via
+    /// `VirtualAlloc2(..., MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER)`.
+    Placeholder,
+    /// Released an exact placeholder and re-allocated at the exact address via
+    /// `VirtualAlloc(..., MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH)` so both
+    /// `GetWriteWatch` (`watch::track` for `<4 GiB` descriptor heaps) and
+    /// `OpenExistingHeapFromAddress1` (`AMDGPU_GEM_USERPTR`) succeed on Wine.
+    WriteWatch,
+}
+
 #[derive(Default)]
 struct Physical {
     /// Mapped views by address: their length and what they show.
@@ -580,8 +603,9 @@ struct Physical {
     /// Placeholders that are some view's own, left by its unmapping: address
     /// and length. The title may have joined one with others since.
     holes: HashMap<usize, usize>,
-    /// Addresses of active `PAGE`-sized un-aliased views backed by `VirtualAlloc2` on Wine.
-    privates: std::collections::HashSet<usize>,
+    /// Base addresses of active un-aliased private views on Wine, with how
+    /// each was allocated (length is in `views[&base].0`).
+    privates: HashMap<usize, PrivateKind>,
 }
 
 impl Physical {
@@ -682,6 +706,26 @@ impl Shown {
             }
         }
         out
+    }
+
+    /// Whether any of `count` consecutive pages starting at `slice` is mapped anywhere.
+    fn has_any(&self, slice: &Slice, count: usize) -> bool {
+        if count == 0 {
+            return false;
+        }
+        let section = Arc::as_ptr(&slice.section) as usize;
+        let end_idx = slice.index + count;
+        for &(_, len, of, index) in &self.long {
+            if of == section && index < end_idx && slice.index < index + len / PAGE {
+                return true;
+            }
+        }
+        for idx in slice.index..end_idx {
+            if self.pages.get(&(section, idx)).is_some_and(|v| !v.is_empty()) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -1198,18 +1242,73 @@ pub(crate) fn lift_thread() {
     }
 }
 
+fn env_tri(name: &str) -> Option<bool> {
+    match std::env::var(name).ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Per-test override for [`port_private_on`] so unit tests can exercise
+    /// private `<4 GiB` backing deterministically without mutating process env.
+    static TEST_PORT_PRIVATE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_PORT_PRIVATE`: Wine-only switch (default `0` when unset and
+/// `VICTORY_PORT_CONSTANTS` is not `1`; auto-enabled on Wine when
+/// `VICTORY_PORT_CONSTANTS=1` unless `VICTORY_PORT_PRIVATE=0`). Backs `<4 GiB`
+/// `LOW_RESERVATIONS` commits with anonymous `MEM_PRIVATE` (`MEM_WRITE_WATCH`)
+/// memory so RADV `AMDGPU_GEM_USERPTR` (`OpenExistingHeapFromAddress1`) and
+/// `GetWriteWatch` (`watch::track` for `<4 GiB` descriptor heaps) both succeed,
+/// lazily promoting back to a section view if anything ever aliases or calls
+/// `write_physical` on those pages.
+fn port_private_on() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TEST_PORT_PRIVATE.get() {
+        return forced;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Read once, here: Wine private-memory backing for renderer port #1.
+    *ON.get_or_init(|| {
+        if !on_wine() {
+            return false;
+        }
+        match env_tri("VICTORY_PORT_PRIVATE") {
+            Some(v) => v,
+            None => matches!(env_tri("VICTORY_PORT_CONSTANTS"), Some(true)),
+        }
+    })
+}
+
 /// Renderer port 1 (`VICTORY_PORT_CONSTANTS`, off by default to match
-/// `victory_gpu::port`; `1` turns it on): xmem's part, [`arrange`].
+/// `victory_gpu::port`; `1` turns it on, or `VICTORY_PORT_PRIVATE=1` on Wine
+/// unless `VICTORY_PORT_CONSTANTS=0`): xmem's part, [`arrange`].
 fn port_on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| {
-        matches!(std::env::var("VICTORY_PORT_CONSTANTS").ok().as_deref().map(str::trim), Some("1"))
-    });
-    *ON
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Read once, here: the switch of renderer port #1.
+    *ON.get_or_init(|| match env_tri("VICTORY_PORT_CONSTANTS") {
+        Some(v) => v,
+        None => on_wine() && matches!(env_tri("VICTORY_PORT_PRIVATE"), Some(true)),
+    })
 }
 
 /// The title's reservations of 64 KiB pages for 32-bit graphics memory:
 /// base and bytes (one, of 185 MB, in Grand Theft Auto VI).
 static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// The `<4 GiB` reservation containing `[base, base + len)`, if any.
+fn low_reservation_for(base: usize, len: usize) -> Option<(usize, usize)> {
+    let end = base.checked_add(len)?;
+    LOW_RESERVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .copied()
+        .find(|&(at, bytes)| at <= base && end <= at + bytes)
+}
 
 /// Pages given another place in their section so far by [`arrange`], and
 /// the times it found a page that was not fresh.
@@ -1228,13 +1327,7 @@ static ARRANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// never written (no commit bit), so every page still reads as zeros and
 /// which slice a number names is not observable by the title.
 fn arrange(base: usize, pages: &[usize]) {
-    let Some((first, bytes)) = LOW_RESERVATIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .copied()
-        .find(|&(at, len)| at <= base && base + pages.len() * PAGE <= at + len)
-    else {
+    let Some((first, bytes)) = low_reservation_for(base, pages.len() * PAGE) else {
         return;
     };
     let mut table = page_table_mut();
@@ -1256,7 +1349,11 @@ fn arrange(base: usize, pages: &[usize]) {
         }
         return;
     }
-    let fresh = |index: usize| section.committed[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0;
+    let fresh = |index: usize| {
+        section.committed[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0
+            && !section.is_private(index)
+            && !section.has_section_data(index)
+    };
     // Which number has which slice of the section.
     let mut owner: HashMap<usize, usize> = table
         .pages
@@ -1314,7 +1411,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
-    if port_on()
+    if (port_on() || port_private_on())
         && let Some(pages) = &pages
     {
         arrange(base, pages);
@@ -1704,10 +1801,10 @@ struct Op {
     slice: Option<Slice>,
     /// A view of this page alone is there, to be unmapped.
     had: bool,
-    /// Whether the view being replaced at `at` is a private `VirtualAlloc2` allocation.
-    had_private: bool,
-    /// Map the new page as an un-aliased private `VirtualAlloc2` allocation on Wine.
-    use_private: bool,
+    /// If the view being replaced at `at` was privately backed, how it was allocated.
+    had_private: Option<PrivateKind>,
+    /// Map the new page as an un-aliased private allocation on Wine.
+    use_private: Option<PrivateKind>,
     /// Copy non-zero section contents into the new private page after allocation.
     copy_from_section: bool,
     /// The placeholder is the page's own (or will be, after the unmapping).
@@ -1720,8 +1817,8 @@ impl Op {
             at,
             slice,
             had: false,
-            had_private: false,
-            use_private: false,
+            had_private: None,
+            use_private: None,
             copy_from_section: false,
             own: false,
         }
@@ -1730,8 +1827,8 @@ impl Op {
     /// The system calls; whether the host did as asked.
     fn run(&self) -> bool {
         if self.had {
-            let gone = if self.had_private {
-                i32::from(private_unmap_sys(self.at))
+            let gone = if let Some(kind) = self.had_private {
+                i32::from(private_unmap_sys(self.at, PAGE, kind))
             } else {
                 // SAFETY: a view we mapped; it becomes a placeholder again.
                 counted(Call::Unmap, || unsafe {
@@ -1749,8 +1846,9 @@ impl Op {
         let Some(slice) = &self.slice else {
             return true;
         };
-        if self.use_private {
-            show_private(self.at, self.own)
+        if let Some(kind) = self.use_private {
+            let state = if self.own { PlaceholderState::KnownWhole } else { PlaceholderState::NeedsSplit };
+            show_private_range(self.at, PAGE, state, kind)
                 && (!self.copy_from_section || copy_section_page_to(self.at, slice))
         } else {
             show(self.at, PAGE, slice, self.own)
@@ -1806,10 +1904,11 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             Some((base, PAGE)) if base == op.at => {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
                     shown_mut().forget(op.at, size, &slice);
-                    if physical.privates.remove(&op.at) {
-                        save_private_to_section(op.at, &slice);
+                    if let Some(kind) = physical.privates.remove(&op.at) {
+                        victory_gpu::title_memory_unmapping(op.at, PAGE);
+                        save_private_to_section(op.at, PAGE, &slice);
                         slice.section.set_private(slice.index, false);
-                        op.had_private = true;
+                        op.had_private = Some(kind);
                     } else {
                         victory_gpu::title_memory_unmapping(op.at, PAGE);
                     }
@@ -1850,8 +1949,19 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             }
         }
         let active_write = slice.section.active_writes.load(Ordering::Acquire) > 0;
-        if private_enabled() && !multi_in_batch && !active_write && !has_shown(slice) {
-            op.use_private = true;
+        let private_kind = if port_private_on() && low_reservation_for(op.at, PAGE).is_some() {
+            Some(PrivateKind::WriteWatch)
+        } else if private_enabled() {
+            Some(PrivateKind::Placeholder)
+        } else {
+            None
+        };
+        if let Some(kind) = private_kind
+            && !multi_in_batch
+            && !active_write
+            && !has_shown(slice)
+        {
+            op.use_private = Some(kind);
             op.copy_from_section = slice.section.has_section_data(slice.index);
         } else {
             slice.section.mark_section_data(slice.index);
@@ -1863,13 +1973,21 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         match op.slice {
             Some(slice) if done => {
                 // As in `map`.
-                if op.use_private {
+                if let Some(kind) = op.use_private {
                     slice.section.set_private(slice.index, true);
-                    physical.privates.insert(op.at);
+                    physical.privates.insert(op.at, kind);
+                    if kind == PrivateKind::WriteWatch {
+                        victory_gpu::title_memory_placeholder(op.at, PAGE, false);
+                        victory_gpu::title_memory_allocated(op.at, PAGE);
+                    }
+                    shown_mut().note(op.at, PAGE, &slice);
+                    victory_gpu::title_memory_remapped(op.at, PAGE);
+                    victory_gpu::title_memory_view(op.at, PAGE, PRIVATE_SECTION, 0);
+                } else {
+                    shown_mut().note(op.at, PAGE, &slice);
+                    victory_gpu::title_memory_remapped(op.at, PAGE);
+                    victory_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
                 }
-                shown_mut().note(op.at, PAGE, &slice);
-                victory_gpu::title_memory_remapped(op.at, PAGE);
-                victory_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
                 physical.views.insert(op.at, (PAGE, slice));
             }
             None if op.had && done => {
@@ -2064,37 +2182,204 @@ fn has_shown(slice: &Slice) -> bool {
         .is_empty()
 }
 
-fn private_unmap_sys(at: usize) -> bool {
-    // SAFETY: `at` is an active private placeholder replacement of `PAGE` bytes.
-    counted(Call::Unmap, || unsafe {
-        VirtualFree(at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
-    }) != 0
+fn range_has_shown(slice: &Slice, pages: usize) -> bool {
+    SHOWN
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .has_any(slice, pages)
 }
 
-fn show_private(at: usize, own: bool) -> bool {
-    let alloc = || {
-        // SAFETY: `[at, at + PAGE)` is a `PAGE`-sized placeholder.
-        counted(Call::Map, || unsafe {
-            VirtualAlloc2(
-                GetCurrentProcess(),
-                at as *const c_void,
-                PAGE,
-                MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
-                PAGE_READWRITE,
-                std::ptr::null_mut(),
-                0,
-            )
-        })
-    };
-    if !own {
-        split(at, PAGE);
+fn private_unmap_sys(at: usize, len: usize, kind: PrivateKind) -> bool {
+    match kind {
+        PrivateKind::Placeholder => {
+            // SAFETY: `[at, at + len)` is an active private placeholder replacement.
+            counted(Call::Unmap, || unsafe {
+                VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
+            }) != 0
+        }
+        PrivateKind::WriteWatch => {
+            // SAFETY: `[at, at + len)` is an active `VirtualAlloc(..., MEM_WRITE_WATCH)`
+            // replacement inside a placeholder reservation; release it and restore
+            // the exact placeholder so future `MapViewOfFile3` / mappings succeed.
+            let freed = counted(Call::Unmap, || unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) }) != 0;
+            if !freed {
+                return false;
+            }
+            let ph = unsafe {
+                VirtualAlloc2(
+                    GetCurrentProcess(),
+                    at as *const c_void,
+                    len,
+                    MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                    PAGE_NOACCESS,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if ph as usize == at {
+                victory_gpu::title_memory_placeholder(at, len, true);
+                true
+            } else {
+                tracing::warn!(
+                    address = format_args!("{at:#x}"),
+                    len,
+                    error = %std::io::Error::last_os_error(),
+                    "failed to restore placeholder after releasing private write-watch view"
+                );
+                false
+            }
+        }
     }
-    let mut view = alloc();
-    if view as usize != at {
-        split(at, PAGE);
-        view = alloc();
+}
+
+fn is_exact_placeholder(base: usize, len: usize) -> bool {
+    // SAFETY: plain query into our own process.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let n = unsafe { VirtualQueryEx(GetCurrentProcess(), base as *const c_void, &mut info, size_of_val(&info)) };
+    n != 0 && info.BaseAddress as usize == base && info.State == MEM_RESERVE && info.RegionSize == len
+}
+
+fn prepare_exact_placeholder(base: usize, len: usize, state: PlaceholderState) -> bool {
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    if is_exact_placeholder(base, len) {
+        return true;
     }
-    view as usize == at
+    match state {
+        PlaceholderState::KnownWhole => {}
+        PlaceholderState::NeedsSplit => split(base, len),
+        PlaceholderState::NeedsCoalesce if len > PAGE => {
+            counted(Call::Split, || unsafe {
+                VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
+            });
+        }
+        PlaceholderState::NeedsCoalesce => {}
+    }
+    if is_exact_placeholder(base, len) {
+        return true;
+    }
+    split(base, len);
+    if is_exact_placeholder(base, len) {
+        return true;
+    }
+    if len > PAGE {
+        counted(Call::Split, || unsafe {
+            VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
+        });
+        if is_exact_placeholder(base, len) {
+            return true;
+        }
+        for k in (0..len).step_by(PAGE) {
+            split(base + k, PAGE);
+        }
+        counted(Call::Split, || unsafe {
+            VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
+        });
+        if is_exact_placeholder(base, len) {
+            return true;
+        }
+    }
+    false
+}
+
+fn show_private_range(base: usize, len: usize, state: PlaceholderState, kind: PrivateKind) -> bool {
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    match kind {
+        PrivateKind::Placeholder => {
+            let alloc = || {
+                // SAFETY: `[base, base + len)` is a placeholder of `len` bytes.
+                counted(Call::Map, || unsafe {
+                    VirtualAlloc2(
+                        GetCurrentProcess(),
+                        base as *const c_void,
+                        len,
+                        MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                        PAGE_READWRITE,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                })
+            };
+            let mut view = match state {
+                PlaceholderState::KnownWhole => alloc(),
+                PlaceholderState::NeedsSplit => {
+                    split(base, len);
+                    alloc()
+                }
+                PlaceholderState::NeedsCoalesce if len > PAGE => {
+                    counted(Call::Split, || unsafe {
+                        VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
+                    });
+                    alloc()
+                }
+                PlaceholderState::NeedsCoalesce => alloc(),
+            };
+            if view as usize != base && state == PlaceholderState::NeedsCoalesce {
+                split(base, len);
+                view = alloc();
+            }
+            if view as usize != base && len > PAGE {
+                if state != PlaceholderState::NeedsCoalesce {
+                    counted(Call::Split, || unsafe {
+                        VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
+                    });
+                    view = alloc();
+                }
+                if view as usize != base {
+                    for k in (0..len).step_by(PAGE) {
+                        split(base + k, PAGE);
+                    }
+                    counted(Call::Split, || unsafe {
+                        VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
+                    });
+                    view = alloc();
+                }
+            }
+            view as usize == base
+        }
+        PrivateKind::WriteWatch => {
+            if !prepare_exact_placeholder(base, len, state) {
+                return false;
+            }
+            // SAFETY: `[base, base + len)` was just verified to be one exact free
+            // placeholder view; releasing it frees only `[base, base + len)` and
+            // `VirtualAlloc` immediately claims the exact same address with
+            // `MEM_WRITE_WATCH` (registering in Wine's `ww_ranges` so both
+            // `GetWriteWatch` and `OpenExistingHeapFromAddress1` succeed).
+            if counted(Call::Unmap, || unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) }) == 0 {
+                return false;
+            }
+            let view = counted(Call::Map, || unsafe {
+                VirtualAlloc(
+                    base as *const c_void,
+                    len,
+                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+            });
+            if view as usize == base {
+                return true;
+            }
+            tracing::warn!(
+                address = format_args!("{base:#x}"),
+                len,
+                error = %std::io::Error::last_os_error(),
+                "VirtualAlloc(MEM_WRITE_WATCH) at 32-bit placeholder failed; restoring placeholder"
+            );
+            // Restore placeholder so caller can fall back cleanly to `MapViewOfFile3`.
+            unsafe {
+                VirtualAlloc2(
+                    GetCurrentProcess(),
+                    base as *const c_void,
+                    len,
+                    MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                    PAGE_NOACCESS,
+                    std::ptr::null_mut(),
+                    0,
+                );
+            }
+            false
+        }
+    }
 }
 
 fn copy_section_page_to(at: usize, slice: &Slice) -> bool {
@@ -2112,6 +2397,22 @@ fn copy_section_page_to(at: usize, slice: &Slice) -> bool {
     }
 }
 
+fn copy_section_range_to(base: usize, len: usize, slice: &Slice) -> bool {
+    for k in 0..len / PAGE {
+        let idx = slice.index + k;
+        if slice.section.has_section_data(idx) {
+            let page_slice = Slice {
+                section: slice.section.clone(),
+                index: idx,
+            };
+            if !copy_section_page_to(base + k * PAGE, &page_slice) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn private_enabled() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
         on_wine() && std::env::var_os("VICTORY_XMEM_PRIVATE").is_some_and(|v| v == "1")
@@ -2119,51 +2420,82 @@ fn private_enabled() -> bool {
     *ON
 }
 
-fn save_private_to_section(at: usize, slice: &Slice) {
-    victory_gpu::title_memory_unmapping(at, PAGE);
-    // SAFETY: `at..at+PAGE` is readable private memory owned by `physical` lock; GPU readers drained above.
-    let non_zero = unsafe {
-        std::slice::from_raw_parts(at as *const u64, PAGE / size_of::<u64>())
-            .iter()
-            .any(|&w| w != 0)
-    };
-    if !non_zero && !slice.section.has_section_data(slice.index) {
-        return;
-    }
-    if non_zero {
-        slice.section.mark_section_data(slice.index);
-    }
-    // SAFETY: `at..at+PAGE` is readable source memory of one physical page.
-    let src = unsafe { std::slice::from_raw_parts(at as *const u8, PAGE) };
-    if let Some(dst) = slice.section.window(slice.index, 1) {
-        // SAFETY: `dst..dst+PAGE` is committed section memory for `slice`.
-        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst as *mut u8, PAGE) };
-    } else if let Some(mut view) = View::map(slice, 1) {
-        view.bytes().copy_from_slice(src);
-    } else {
-        tracing::warn!(at = format_args!("{at:#x}"), "failed to flush private page to section");
+/// Flushes non-zero private pages in `[base, base + len)` back to `slice.section`.
+/// Caller must invoke `victory_gpu::title_memory_unmapping(base, len)` beforehand
+/// so in-place port heaps, views, watch guards, and GPU readers are torn down.
+fn save_private_to_section(base: usize, len: usize, slice: &Slice) {
+    for k in 0..len / PAGE {
+        let at = base + k * PAGE;
+        let idx = slice.index + k;
+        // SAFETY: `at..at+PAGE` is readable private memory owned by `physical` lock; GPU readers drained above.
+        let non_zero = unsafe {
+            std::slice::from_raw_parts(at as *const u64, PAGE / size_of::<u64>())
+                .iter()
+                .any(|&w| w != 0)
+        };
+        if !non_zero && !slice.section.has_section_data(idx) {
+            continue;
+        }
+        if non_zero {
+            slice.section.mark_section_data(idx);
+        }
+        let page_slice = Slice {
+            section: slice.section.clone(),
+            index: idx,
+        };
+        // SAFETY: `at..at+PAGE` is readable source memory of one physical page.
+        let src = unsafe { std::slice::from_raw_parts(at as *const u8, PAGE) };
+        if let Some(dst) = page_slice.section.window(idx, 1) {
+            // SAFETY: `dst..dst+PAGE` is committed section memory for `page_slice`.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst as *mut u8, PAGE) };
+        } else if let Some(mut view) = View::map(&page_slice, 1) {
+            view.bytes().copy_from_slice(src);
+        } else {
+            tracing::warn!(at = format_args!("{at:#x}"), "failed to flush private page to section");
+        }
     }
 }
 
-fn promote_private_at(physical: &mut Physical, at: usize) {
-    if !physical.privates.remove(&at) {
-        return;
-    }
-    let Some((size, slice)) = physical.views.remove(&at) else {
+fn promote_private_at(physical: &mut Physical, va: usize) {
+    let Some(base) = physical
+        .views
+        .range(..=va)
+        .next_back()
+        .filter(|(b, (sz, _))| va < **b + *sz)
+        .map(|(&b, _)| b)
+    else {
         return;
     };
-    shown_mut().forget(at, size, &slice);
-    save_private_to_section(at, &slice);
-    slice.section.set_private(slice.index, false);
-    slice.section.mark_section_data(slice.index);
-    if !private_unmap_sys(at) {
+    let Some(kind) = physical.privates.remove(&base) else {
+        return;
+    };
+    let Some((size, slice)) = physical.views.remove(&base) else {
+        return;
+    };
+    shown_mut().forget(base, size, &slice);
+    // Tear down in-place port heaps, `VIEWS.privates`, watch guards, and caches
+    // before flushing and unmapping the private backing pages.
+    victory_gpu::title_memory_unmapping(base, size);
+    save_private_to_section(base, size, &slice);
+    for idx in slice.index..slice.index + size / PAGE {
+        slice.section.set_private(idx, false);
+        slice.section.mark_section_data(idx);
+    }
+    if !private_unmap_sys(base, size, kind) {
         return;
     }
-    if show_with(at, PAGE, &slice, PlaceholderState::KnownWhole) {
-        shown_mut().note(at, PAGE, &slice);
-        victory_gpu::title_memory_remapped(at, PAGE);
-        victory_gpu::title_memory_view(at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
-        physical.views.insert(at, (PAGE, slice));
+    if show_with(base, size, &slice, PlaceholderState::KnownWhole) {
+        shown_mut().note(base, size, &slice);
+        victory_gpu::title_memory_remapped(base, size);
+        victory_gpu::title_memory_view(base, size, slice.section.handle as usize, (slice.index * PAGE) as u64);
+        physical.views.insert(base, (size, slice));
+        if kind == PrivateKind::WriteWatch {
+            tracing::info!(
+                base = format_args!("{base:#x}"),
+                size,
+                "renderer port 1 (VICTORY_PORT_PRIVATE): lazily promoted private 32-bit range to section view"
+            );
+        }
     }
 }
 
@@ -2197,23 +2529,46 @@ fn ensure_section_runs(runs: &[(Slice, usize)]) -> SectionWriteGuard {
     SectionWriteGuard(active)
 }
 
-fn map_private(physical: &mut Physical, base: usize, slice: Slice, state: PlaceholderState) -> bool {
-    physical.holes.retain(|&h, _| h < base || h >= base + PAGE);
-    let own = state == PlaceholderState::KnownWhole
-        || (state == PlaceholderState::NeedsSplit && physical.holes.get(&base) == Some(&PAGE) && lean());
-    if !show_private(base, own) {
+fn map_private_range(
+    physical: &mut Physical,
+    base: usize,
+    len: usize,
+    slice: Slice,
+    state: PlaceholderState,
+    kind: PrivateKind,
+) -> bool {
+    let eff_state = if state == PlaceholderState::NeedsSplit && physical.holes.get(&base) == Some(&len) && lean() {
+        PlaceholderState::KnownWhole
+    } else {
+        state
+    };
+    physical.holes.retain(|&h, _| h < base || h >= base + len);
+    if !show_private_range(base, len, eff_state, kind) {
         return false;
     }
-    if slice.section.has_section_data(slice.index) && !copy_section_page_to(base, &slice) {
-        private_unmap_sys(base);
+    if !copy_section_range_to(base, len, &slice) {
+        private_unmap_sys(base, len, kind);
         return false;
     }
-    slice.section.set_private(slice.index, true);
-    physical.privates.insert(base);
-    shown_mut().note(base, PAGE, &slice);
-    victory_gpu::title_memory_remapped(base, PAGE);
-    victory_gpu::title_memory_view(base, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
-    physical.views.insert(base, (PAGE, slice));
+    for idx in slice.index..slice.index + len / PAGE {
+        slice.section.set_private(idx, true);
+    }
+    physical.privates.insert(base, kind);
+    if kind == PrivateKind::WriteWatch {
+        victory_gpu::title_memory_placeholder(base, len, false);
+        victory_gpu::title_memory_allocated(base, len);
+    }
+    shown_mut().note(base, len, &slice);
+    victory_gpu::title_memory_remapped(base, len);
+    victory_gpu::title_memory_view(base, len, PRIVATE_SECTION, 0);
+    physical.views.insert(base, (len, slice));
+    if kind == PrivateKind::WriteWatch {
+        tracing::info!(
+            base = format_args!("{base:#x}"),
+            len,
+            "renderer port 1 (VICTORY_PORT_PRIVATE): 32-bit graphics range backed by anonymous MEM_PRIVATE (MEM_WRITE_WATCH)"
+        );
+    }
     true
 }
 
@@ -2221,16 +2576,21 @@ fn map_private(physical: &mut Physical, base: usize, slice: Slice, state: Placeh
 fn unmap_exact_neighbor(physical: &mut Physical, at: usize) -> Option<(usize, Slice)> {
     let (size, slice) = physical.views.remove(&at)?;
     shown_mut().forget(at, size, &slice);
-    if physical.privates.remove(&at) {
-        save_private_to_section(at, &slice);
-        slice.section.set_private(slice.index, false);
-        let gone = private_unmap_sys(at);
+    if let Some(kind) = physical.privates.remove(&at) {
+        victory_gpu::title_memory_unmapping(at, size);
+        save_private_to_section(at, size, &slice);
+        for idx in slice.index..slice.index + size / PAGE {
+            slice.section.set_private(idx, false);
+        }
+        let gone = private_unmap_sys(at, size, kind);
         if !gone {
-            slice.section.set_private(slice.index, true);
-            physical.privates.insert(at);
+            for idx in slice.index..slice.index + size / PAGE {
+                slice.section.set_private(idx, true);
+            }
+            physical.privates.insert(at, kind);
             shown_mut().note(at, size, &slice);
             victory_gpu::title_memory_remapped(at, size);
-            victory_gpu::title_memory_view(at, size, slice.section.handle as usize, (slice.index * PAGE) as u64);
+            victory_gpu::title_memory_view(at, size, PRIVATE_SECTION, 0);
             physical.views.insert(at, (size, slice));
             return None;
         }
@@ -2264,18 +2624,39 @@ fn map_coalesced(
     mut slice: Slice,
     state: PlaceholderState,
 ) -> bool {
+    // Renderer port 1 (`VICTORY_PORT_PRIVATE=1` on Wine): back `<4 GiB`
+    // `LOW_RESERVATIONS` commits with anonymous `MEM_PRIVATE` (`MEM_WRITE_WATCH`)
+    // instead of a Wine `memfd` section view so RADV `AMDGPU_GEM_USERPTR`
+    // (`OpenExistingHeapFromAddress1`) and `GetWriteWatch` (`watch::track`) both
+    // succeed. Never coalesce these into a `MapViewOfFile3` section view.
+    if port_private_on() && low_reservation_for(base, len).is_some() {
+        let pages = len / PAGE;
+        if slice.section.active_writes.load(Ordering::Acquire) == 0
+            && !range_has_shown(&slice, pages)
+            && map_private_range(physical, base, len, slice.clone(), state, PrivateKind::WriteWatch)
+        {
+            return true;
+        }
+        return map_with(physical, base, len, slice, state);
+    }
     let left_base = physical
         .views
         .range(..base)
         .next_back()
-        .and_then(|(&pb, &(pl, ref ps))| can_merge_left(pb, pl, ps, base, len, &slice).then_some(pb));
+        .and_then(|(&pb, &(pl, ref ps))| {
+            (can_merge_left(pb, pl, ps, base, len, &slice)
+                && !matches!(physical.privates.get(&pb), Some(PrivateKind::WriteWatch)))
+            .then_some(pb)
+        });
     let left_extra = left_base.and_then(|pb| physical.views.get(&pb)).map_or(0, |&(pl, _)| pl);
     let right_base = physical
         .views
         .range(base + len..)
         .next()
         .and_then(|(&nb, &(nl, ref ns))| {
-            (can_merge_right(nb, nl, ns, base, len, &slice) && left_extra + len + nl <= COALESCE_CAP)
+            (can_merge_right(nb, nl, ns, base, len, &slice)
+                && !matches!(physical.privates.get(&nb), Some(PrivateKind::WriteWatch))
+                && left_extra + len + nl <= COALESCE_CAP)
                 .then_some(nb)
         });
     if left_base.is_none() && right_base.is_none() {
@@ -2284,7 +2665,7 @@ fn map_coalesced(
             && slice.section.active_writes.load(Ordering::Acquire) == 0
             && !has_shown(&slice)
         {
-            return map_private(physical, base, slice, state);
+            return map_private_range(physical, base, PAGE, slice, state, PrivateKind::Placeholder);
         }
         return map_with(physical, base, len, slice, state);
     }
@@ -2536,12 +2917,32 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             continue;
         };
         shown_mut().forget(at, size, &slice);
-        if physical.privates.remove(&at) {
-            save_private_to_section(at, &slice);
-            slice.section.set_private(slice.index, false);
-            let gone = private_unmap_sys(at);
+        if let Some(kind) = physical.privates.remove(&at) {
+            if at < base || at + size > end {
+                // Parts of it stay, and are mapped again below.
+                victory_gpu::title_memory_splitting(at, size);
+            }
+            victory_gpu::title_memory_unmapping(at, size);
+            save_private_to_section(at, size, &slice);
+            for idx in slice.index..slice.index + size / PAGE {
+                slice.section.set_private(idx, false);
+            }
+            let gone = private_unmap_sys(at, size, kind);
             if gone && at >= base && at + size <= end {
                 physical.holes.insert(at, size);
+            }
+            if at < base {
+                map_coalesced(physical, at, base - at, slice.clone(), PlaceholderState::NeedsSplit);
+            }
+            if at + size > end {
+                let index = slice.index + (end - at) / PAGE;
+                map_coalesced(
+                    physical,
+                    end,
+                    at + size - end,
+                    Slice { index, ..slice },
+                    PlaceholderState::NeedsSplit,
+                );
             }
             continue;
         }
@@ -2665,7 +3066,26 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
-        victory_gpu::title_memory_freed(address as usize, size);
+        let at = address as usize;
+        let mut free_len = size;
+        if free_len == 0 && !address.is_null() {
+            // SAFETY: plain query into our own process.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            if unsafe { VirtualQueryEx(GetCurrentProcess(), address, &mut info, size_of_val(&info)) } != 0 {
+                free_len = info.RegionSize;
+            }
+        }
+        if free_len > 0 {
+            victory_gpu::title_memory_freeing(at, free_len);
+        }
+        LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(r_at, r_len)| {
+            if free_len == 0 {
+                r_at != at
+            } else {
+                r_at + r_len <= at || r_at >= at.saturating_add(free_len)
+            }
+        });
+        victory_gpu::title_memory_freed(at, size);
     }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }
@@ -3435,7 +3855,7 @@ mod tests {
         if private_enabled() {
             let phys = physical();
             assert!(
-                scatter_at.iter().all(|&a| phys.privates.contains(&(a as usize))),
+                scatter_at.iter().all(|&a| phys.privates.contains_key(&(a as usize))),
                 "non-adjacent single pages should use private backing when enabled"
             );
         }
@@ -3469,7 +3889,7 @@ mod tests {
         let seed_va = (va_base + 5 * PAGE) as *mut c_void;
         assert_eq!(XMemMapPhysicalPagesScatter([seed_va].as_ptr(), 1, extra.as_ptr()), 1);
         if private_enabled() {
-            assert!(physical().privates.contains(&(seed_va as usize)), "preloaded un-aliased page should use Private backing");
+            assert!(physical().privates.contains_key(&(seed_va as usize)), "preloaded un-aliased page should use Private backing");
         }
         // SAFETY: `seed_va` contains seeded section bytes.
         let got2 = unsafe { std::slice::from_raw_parts((seed_va as *const u8).add(256), 14) };
@@ -3480,5 +3900,135 @@ mod tests {
         }
         assert_eq!(XMemFreePhysicalPages(1, extra.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    /// Renderer port 1 (`VICTORY_PORT_PRIVATE=1`): `<4 GiB` `LOW_RESERVATIONS`
+    /// split into multiple placeholders and mapped out of order (matching GTA VI's
+    /// 185 MiB 32-bit graphics heap) are backed by anonymous `MEM_PRIVATE`
+    /// (`MEM_WRITE_WATCH`) memory, support `GetWriteWatch`, never coalesce back
+    /// into section views, and lazily promote via `promote_private_at` on interior
+    /// aliasing, `write_physical`, or partial unmap.
+    #[test]
+    fn port_private_low_reservation_backs_privately_and_promotes_lazily() {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                TEST_PORT_PRIVATE.set(None);
+            }
+        }
+        TEST_PORT_PRIVATE.set(Some(true));
+        let _reset = ResetGuard;
+
+        const TOTAL: usize = 12;
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            TOTAL * PAGE,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            GRAPHICS | ADDRESS_32BIT,
+            PAGE_NOACCESS,
+        );
+        assert!(!base.is_null() && (base as usize) + TOTAL * PAGE <= (1usize << 32));
+        let at = |p: usize| base.wrapping_byte_add(p * PAGE);
+
+        // Split into 4 placeholders: [0..2), [2..3), [3..7), [7..12).
+        // SAFETY: splitting our own placeholder reservation.
+        unsafe {
+            assert_ne!(VirtualFree(at(0), 2 * PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+            assert_ne!(VirtualFree(at(2), PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+            assert_ne!(VirtualFree(at(3), 4 * PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+        }
+
+        let pages = allocate(TOTAL);
+        // Map the 4 pieces out of order (as GTA VI does for its 5 pieces).
+        assert_eq!(XMemMapPhysicalPages(at(7), 5, pages[0..5].as_ptr()), at(7));
+        assert_eq!(XMemMapPhysicalPages(at(0), 2, pages[5..7].as_ptr()), at(0));
+        assert_eq!(XMemMapPhysicalPages(at(3), 4, pages[7..11].as_ptr()), at(3));
+        assert_eq!(XMemMapPhysicalPages(at(2), 1, pages[11..12].as_ptr()), at(2));
+
+        // All 4 pieces must stay privately backed (`PrivateKind::WriteWatch`),
+        // `MEM_PRIVATE | MEM_COMMIT | PAGE_READWRITE`, with live `GetWriteWatch`.
+        {
+            let phys = physical();
+            for p in [0, 2, 3, 7] {
+                assert_eq!(
+                    phys.privates.get(&(at(p) as usize)),
+                    Some(&PrivateKind::WriteWatch),
+                    "piece at page {p} must be WriteWatch private"
+                );
+            }
+        }
+        for p in 0..TOTAL {
+            let info = query(at(p));
+            assert_eq!(info.host.State, MEM_COMMIT, "page {p} committed");
+            assert_eq!(info.host.Type, windows_sys::Win32::System::Memory::MEM_PRIVATE, "page {p} MEM_PRIVATE");
+            assert_eq!(info.host.Protect, PAGE_READWRITE, "page {p} RW");
+        }
+        // Verify GetWriteWatch works on piece 0 (descriptor heap piece).
+        // SAFETY: committed write-watched memory at `at(0)`.
+        unsafe {
+            windows_sys::Win32::System::Memory::ResetWriteWatch(at(0), 2 * PAGE);
+            at(0).cast::<u64>().write_volatile(0x1122_3344_5566_7788);
+            let (mut addrs, mut count, mut gran) = ([std::ptr::null_mut::<c_void>(); 16], 16usize, 0u32);
+            let r = windows_sys::Win32::System::Memory::GetWriteWatch(0, at(0), 2 * PAGE, addrs.as_mut_ptr(), &mut count, &mut gran);
+            assert_eq!(r, 0, "GetWriteWatch must succeed on <4 GiB private piece");
+            assert!(count >= 1, "GetWriteWatch must detect CPU write");
+        }
+
+        // Write sentinel values into interior pages of pieces 2 ([3..7)) and 3 ([7..12)).
+        // SAFETY: mapped RW memory.
+        unsafe {
+            at(5).cast::<u64>().write(0xAABB_CCDD_EEFF_0011);
+            at(9).cast::<u64>().write(0x1234_5678_9ABC_DEF0);
+        }
+
+        // 1) Alias an INTERIOR page (page 5 = offset +2 inside piece [3..7)) into
+        //    another reservation -> must promote entire piece [3..7) lazily and preserve data!
+        let alias_res = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, GRAPHICS, PAGE_READWRITE);
+        assert!(!alias_res.is_null());
+        let page5_num = pages[9]; // pages[7..11] mapped at at(3..7) -> index +2 is pages[9]
+        assert_eq!(XMemMapPhysicalPages(alias_res, 1, &page5_num), alias_res);
+        // SAFETY: both VAs now alias the promoted section view.
+        unsafe {
+            assert_eq!(alias_res.cast::<u64>().read(), 0xAABB_CCDD_EEFF_0011, "flushed private bytes visible in alias");
+            alias_res.cast::<u64>().write(0x55AA_55AA_1234_5678);
+            assert_eq!(at(5).cast::<u64>().read(), 0x55AA_55AA_1234_5678, "write through alias visible at original VA");
+        }
+        assert!(
+            !physical().privates.contains_key(&(at(3) as usize)),
+            "aliased piece [3..7) must be promoted out of privates"
+        );
+        assert_eq!(
+            physical().privates.get(&(at(7) as usize)),
+            Some(&PrivateKind::WriteWatch),
+            "unaliased piece [7..12) must remain private"
+        );
+
+        // 2) `write_physical` (DirectStorage) into an INTERIOR page (page 9 = offset +2 inside [7..12))
+        //    -> must lazily promote piece [7..12), keep existing bytes at offset 0, and show new bytes at +64!
+        let page9_num = pages[2]; // pages[0..5] mapped at at(7..12) -> index +2 is pages[2]
+        assert!(write_physical(&[page9_num], 64, b"PORT_PRIVATE_DS!"));
+        // SAFETY: promoted section view at `at(9)`.
+        unsafe {
+            assert_eq!(at(9).cast::<u64>().read(), 0x1234_5678_9ABC_DEF0, "existing bytes preserved on promotion");
+            let got = std::slice::from_raw_parts(at(9).cast::<u8>().add(64), 16);
+            assert_eq!(got, b"PORT_PRIVATE_DS!");
+        }
+        assert!(
+            !physical().privates.contains_key(&(at(7) as usize)),
+            "write_physical target piece [7..12) must be promoted out of privates"
+        );
+
+        // 3) Partial unmap of 1 page inside a multi-page private piece ([0..2) -> unmap page 1)
+        //    must preserve surviving page 0's data!
+        assert_eq!(XMemMapPhysicalPages(at(1), 1, std::ptr::null()), at(1));
+        assert_eq!(query(at(1)).host.State, MEM_RESERVE);
+        assert_eq!(query(at(0)).host.State, MEM_COMMIT);
+        // SAFETY: surviving page 0 is still mapped and retains its data.
+        assert_eq!(unsafe { at(0).cast::<u64>().read() }, 0x1122_3344_5566_7788);
+
+        // Clean up.
+        assert_eq!(XMemMapPhysicalPages(alias_res, 1, std::ptr::null()), alias_res);
+        assert_eq!(XMemMapPhysicalPages(base, TOTAL, std::ptr::null()), base);
+        assert_eq!(XMemFreePhysicalPages(TOTAL, pages.as_ptr()), 1);
     }
 }

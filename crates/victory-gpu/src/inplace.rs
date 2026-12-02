@@ -273,9 +273,20 @@ pub(crate) fn place(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size:
 // census needs them to say which view memory is one run of a section (one
 // placed buffer could show it) and which is scattered pages.
 
+/// Sentinel `section` argument passed to [`title_memory_view`] when the
+/// runtime backs physical pages with un-aliased anonymous `MEM_PRIVATE` memory
+/// instead of a section view (`VICTORY_PORT_PRIVATE` / `VICTORY_XMEM_PRIVATE`).
+/// A real Win32 section handle is never 0.
+pub(crate) const PRIVATE_SECTION: usize = 0;
+
 struct Views {
     /// By address: bytes, the section's handle, the offset in it.
     views: BTreeMap<usize, (usize, usize, u64)>,
+    /// By address: bytes of physical-page ranges backed by un-aliased private
+    /// `VirtualAlloc` / `VirtualAlloc2` memory rather than a section view.
+    /// Kept apart from `views` so [`beside`] / [`beside_page`] never read or
+    /// write an unmapped backing section behind private memory's back.
+    privates: BTreeMap<usize, usize>,
     /// By section and byte offset of a 64 KiB page: the address of that
     /// page in every view that shows it. A write through one view of a
     /// page is a write of the bytes every other view shows
@@ -294,6 +305,7 @@ struct Views {
 /// runtime maps or unmaps.
 static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     views: BTreeMap::new(),
+    privates: BTreeMap::new(),
     pages: BTreeMap::new(),
     pages_twice: 0,
     sections: Vec::new(),
@@ -336,10 +348,22 @@ pub fn title_memory_section_gone(section: usize) {
 }
 
 /// The runtime mapped `[at, at + len)` as a view of `section` from
-/// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
+/// `offset` on, or as un-aliased anonymous `MEM_PRIVATE` memory when
+/// `section == 0` ([`PRIVATE_SECTION`]). Call after
+/// [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    if section == PRIVATE_SECTION {
+        if len == 0 {
+            return;
+        }
+        let mut v = views_mut();
+        remove_privates_in(&mut v.privates, at, len);
+        v.privates.insert(at, len);
+        return;
+    }
     {
         let mut v = views_mut();
+        remove_privates_in(&mut v.privates, at, len);
         v.views.insert(at, (len, section, offset));
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
@@ -354,11 +378,24 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     crate::watch::views_mapped(section, offset, len);
 }
 
+fn remove_privates_in(privates: &mut BTreeMap<usize, usize>, at: usize, len: usize) {
+    if privates.is_empty() || len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let first = privates.range(..=at).next_back().filter(|(base, bytes)| **base + **bytes > at).map(|(base, _)| *base);
+    let gone: Vec<usize> = first.into_iter().chain(privates.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
+    for base in gone {
+        privates.remove(&base);
+    }
+}
+
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
     let mut v = views_mut();
+    remove_privates_in(&mut v.privates, at, len);
     if v.views.is_empty() {
         return;
     }
@@ -474,6 +511,17 @@ pub(crate) fn shown_bytes(at: usize, len: usize) -> Option<u64> {
             any = true;
         }
     }
+    if !v.privates.is_empty() {
+        let p_first = v.privates.range(..=at).next_back();
+        let p_rest = v.privates.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
+        for (&base, &bytes) in p_first.into_iter().chain(p_rest) {
+            let (from, to) = (base.max(at), base.saturating_add(bytes).min(end));
+            if from < to {
+                there += (to - from) as u64;
+                any = true;
+            }
+        }
+    }
     any.then_some(there)
 }
 
@@ -485,15 +533,32 @@ pub(crate) fn shown_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
     let v = views();
     let first = v.views.range(..=at).next_back();
     let rest = v.views.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
-    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut pieces: Vec<(usize, usize)> = Vec::new();
     for (&base, view) in first.into_iter().chain(rest) {
         let (from, to) = (base.max(at), base.saturating_add(view.0).min(end));
-        if from >= to {
-            continue;
+        if from < to {
+            pieces.push((from, to - from));
         }
+    }
+    if !v.privates.is_empty() {
+        let p_first = v.privates.range(..=at).next_back();
+        let p_rest = v.privates.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
+        let had = pieces.len();
+        for (&base, &bytes) in p_first.into_iter().chain(p_rest) {
+            let (from, to) = (base.max(at), base.saturating_add(bytes).min(end));
+            if from < to {
+                pieces.push((from, to - from));
+            }
+        }
+        if had > 0 && pieces.len() > had {
+            pieces.sort_unstable_by_key(|&(from, _)| from);
+        }
+    }
+    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(pieces.len());
+    for (from, bytes) in pieces {
         match runs.last_mut() {
-            Some((run, bytes)) if *run + *bytes == from => *bytes += to - from,
-            _ => runs.push((from, to - from)),
+            Some((run, n)) if *run + *n == from => *n += bytes,
+            _ => runs.push((from, bytes)),
         }
     }
     runs
@@ -652,6 +717,153 @@ pub(crate) fn private_whole(at: usize, len: usize) -> bool {
         && info.Type == mem::MEM_PRIVATE
         && info.Protect == mem::PAGE_READWRITE
         && (info.BaseAddress as usize).saturating_add(info.RegionSize) >= at.saturating_add(len)
+}
+
+/// Whether every page of `[at, at + len)` is committed, anonymous `MEM_PRIVATE`,
+/// `PAGE_READWRITE` memory — allowing contiguous adjacent allocations (such as
+/// a split placeholder reservation replaced piece by piece on Wine, which Linux
+/// merges into one anonymous VMA for `AMDGPU_GEM_USERPTR`).
+pub(crate) fn private_committed_rw(at: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    let mut here = at;
+    while here < end {
+        // SAFETY: plain data filled in by the query.
+        let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        if unsafe { mem::VirtualQuery(here as *const c_void, &mut info, size_of_val(&info)) } == 0 {
+            return false;
+        }
+        if info.State != mem::MEM_COMMIT || info.Type != mem::MEM_PRIVATE || info.Protect != mem::PAGE_READWRITE {
+            return false;
+        }
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if next <= here {
+            return false;
+        }
+        here = next;
+    }
+    true
+}
+
+/// Mandatory 64-byte GPU readback canary for an opened host-memory heap
+/// (`OpenExistingHeapFromAddress1`).
+///
+/// Proves the GPU actually reads live CPU bytes from `heap` at `heap_offset`
+/// (corresponding to `cpu_addr`), catching silent fallback to a disconnected
+/// zero-filled buffer (e.g., vkd3d-proton when RADV `AMDGPU_GEM_USERPTR`
+/// rejects a Wine `memfd` mapping with `-EPERM`).
+///
+/// - When `[cpu_addr, cpu_addr + 64)` already contains non-zero bytes, verifies
+///   non-destructively via a 64-byte GPU `CopyBufferRegion` to a `READBACK`
+///   buffer (comparing before/after CPU snapshots so live title memory is never
+///   mutated).
+/// - When `[cpu_addr, cpu_addr + 64)` is all zeros (the common case when a
+///   buffer is first placed), writes a deterministic non-zero 64-byte pattern
+///   to `write_addr`, executes the GPU `CopyBufferRegion` + fence wait,
+///   restores the original zero words via `AtomicU64::compare_exchange` (so a
+///   concurrent title write is never clobbered), and checks the GPU read back
+///   the exact 64-byte pattern.
+pub(crate) fn verify_host_heap(
+    device: &ID3D12Device,
+    heap: &ID3D12Heap,
+    heap_offset: u64,
+    cpu_addr: usize,
+    write_addr: usize,
+) -> Result<(), String> {
+    const CANARY_BYTES: usize = 64;
+    const WORDS: usize = CANARY_BYTES / size_of::<u64>();
+    if !cpu_addr.is_multiple_of(8) || !write_addr.is_multiple_of(8) {
+        return Err(format!("unaligned canary address cpu={cpu_addr:#x} write={write_addr:#x}"));
+    }
+    let probe_buf = place(device, heap, heap_offset, K64 as u64).map_err(|e| format!("canary placed buffer failed: {e}"))?;
+    let mut rig = Rig::new(device).map_err(|e| format!("canary command rig failed: {e}"))?;
+
+    let read_words = |addr: usize| -> [u64; WORDS] {
+        // SAFETY: `addr` is 8-byte aligned and points to committed readable
+        // memory verified by the caller (`private_committed_rw` or `committed`).
+        let atomics = unsafe { &*(addr as *const [AtomicU64; WORDS]) };
+        std::array::from_fn(|i| atomics[i].load(Ordering::SeqCst))
+    };
+    let words_to_bytes = |words: &[u64; WORDS]| -> [u8; CANARY_BYTES] {
+        let mut out = [0u8; CANARY_BYTES];
+        for (i, &w) in words.iter().enumerate() {
+            out[i * 8..(i + 1) * 8].copy_from_slice(&w.to_ne_bytes());
+        }
+        out
+    };
+
+    let orig = read_words(cpu_addr);
+    if orig.iter().any(|&w| w != 0) {
+        // Non-destructive verification against existing non-zero title bytes.
+        let got = rig.fetch(&probe_buf, 0, CANARY_BYTES).map_err(|e| format!("canary GPU CopyBufferRegion failed: {e}"))?;
+        let after = read_words(cpu_addr);
+        let orig_bytes = words_to_bytes(&orig);
+        if got == orig_bytes && orig == after {
+            return Ok(());
+        }
+        if got.iter().all(|&b| b == 0) {
+            return Err("GPU readback returned all zeros instead of live non-zero CPU memory (disconnected fallback heap)".to_owned());
+        }
+        // Tolerate concurrent title writes only if every 8-byte word read by
+        // the GPU matches either the before or after CPU snapshot and at least
+        // one word is non-zero.
+        let coherent = (0..WORDS).all(|i| {
+            let w = u64::from_ne_bytes(got[i * 8..(i + 1) * 8].try_into().unwrap());
+            w == orig[i] || w == after[i]
+        });
+        if coherent {
+            return Ok(());
+        }
+        return Err(format!(
+            "GPU readback diverged from live CPU memory (got {:02x?}.., expected {:02x?}..)",
+            &got[..8],
+            &orig_bytes[..8]
+        ));
+    }
+
+    // Buffer head is zero: write a unique non-zero 64-byte pattern, read it
+    // back on the GPU via CopyBufferRegion, and restore originals afterward.
+    let mut pattern_bytes = [0u8; CANARY_BYTES];
+    let seed = (cpu_addr as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xa5a5_5a5a_c3c3_3c3c;
+    for (i, byte) in pattern_bytes.iter_mut().enumerate() {
+        let v = ((seed >> ((i % 8) * 8)) as u8).wrapping_add((i as u8).wrapping_mul(37).wrapping_add(0x5b));
+        *byte = if v == 0 { 0xa7 } else { v };
+    }
+    let pattern_words: [u64; WORDS] = std::array::from_fn(|i| u64::from_ne_bytes(pattern_bytes[i * 8..(i + 1) * 8].try_into().unwrap()));
+
+    // SAFETY: `write_addr` is 8-byte aligned, committed, and writable.
+    let write_atomics = unsafe { &*(write_addr as *const [AtomicU64; WORDS]) };
+    for i in 0..WORDS {
+        write_atomics[i].store(pattern_words[i], Ordering::SeqCst);
+    }
+    std::sync::atomic::fence(Ordering::SeqCst);
+
+    let fetched = rig.fetch(&probe_buf, 0, CANARY_BYTES);
+
+    // Always restore original bytes before returning, using compare_exchange
+    // so a concurrent title write to any word is preserved rather than clobbered.
+    for i in 0..WORDS {
+        let _ = write_atomics[i].compare_exchange(pattern_words[i], orig[i], Ordering::SeqCst, Ordering::SeqCst);
+    }
+    std::sync::atomic::fence(Ordering::SeqCst);
+
+    let got = fetched.map_err(|e| format!("canary GPU CopyBufferRegion failed: {e}"))?;
+    if got == pattern_bytes {
+        return Ok(());
+    }
+    if got.iter().all(|&b| b == 0) {
+        return Err("GPU readback returned all zeros for 64-byte canary pattern (driver/vkd3d rejected host-memory import)".to_owned());
+    }
+    Err(format!(
+        "GPU readback mismatch on 64-byte canary (got {:02x?}.., expected {:02x?}..)",
+        &got[..8],
+        &pattern_bytes[..8]
+    ))
 }
 
 fn hr<T>(result: &windows::core::Result<T>) -> String {
@@ -1524,5 +1736,30 @@ pub(crate) mod tests {
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
+    }
+
+    /// Private-section mappings (`section == PRIVATE_SECTION == 0`) are
+    /// reported in `shown_bytes`/`shown_runs` but kept out of `views`/`pages`
+    /// so `beside()` / `beside_page()` never read or write a stale backing
+    /// section behind private memory's back.
+    #[test]
+    fn private_section_mappings_stay_out_of_beside_and_alias_tables() {
+        let at = 0x7_9000_0000usize;
+        title_memory_view(at, 2 * K64, PRIVATE_SECTION, 0);
+        title_memory_view(at + 2 * K64, 3 * K64, PRIVATE_SECTION, 0);
+        assert_eq!(shown_bytes(at, 5 * K64), Some(5 * K64 as u64));
+        assert_eq!(shown_runs(at, 5 * K64), vec![(at, 5 * K64)]);
+        assert_eq!(cover(at, 5 * K64), Cover::None);
+        assert!(beside(at, K64).is_none());
+        assert!(beside_page(at).is_none());
+        assert!(pages_of(at).is_empty());
+        assert!(shown_elsewhere(at, at + 5 * K64).is_empty());
+        // Verify full `title_memory_unmapping` path clears `VIEWS.privates` too.
+        crate::watch::title_memory_unmapping(at, 2 * K64);
+        assert_eq!(shown_bytes(at, 5 * K64), Some(3 * K64 as u64));
+        assert_eq!(shown_runs(at, 5 * K64), vec![(at + 2 * K64, 3 * K64)]);
+        crate::watch::title_memory_unmapping(at + 2 * K64, 3 * K64);
+        assert_eq!(shown_bytes(at, 5 * K64), None);
+        assert!(shown_runs(at, 5 * K64).is_empty());
     }
 }
