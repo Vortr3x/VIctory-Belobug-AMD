@@ -114,6 +114,26 @@ paths work where the layer reads them itself. Pass the config path via
 
 ## Quick start: Linux GUI Launcher
 
+### Launcher Installation
+
+1. **Install Python 3 and PySide6 (Qt6):**
+   - **Arch / CachyOS / SteamOS / Manjaro:** `sudo pacman -S python pyside6`
+   - **Ubuntu / Debian / Mint / Pop!_OS:** `sudo apt install python3-pyside6.qtcore python3-pyside6.qtgui python3-pyside6.qtwidgets`
+     *(or an isolated venv detected automatically by `victory-launcher`: `python3 -m venv .venv-launcher && .venv-launcher/bin/pip install PySide6`)*
+   - **Fedora:** `sudo dnf install python3-pyside6`
+2. **Optional (recommended) runtime tools (`gamescope`, `mangohud`, `gamemode`):**
+   - **Arch:** `sudo pacman -S gamescope mangohud gamemode`
+   - **Ubuntu / Debian:** `sudo apt install gamescope mangohud gamemode`
+   - **Fedora:** `sudo dnf install gamescope mangohud gamemode`
+3. **One-command setup & desktop integration:**
+   ```bash
+   chmod +x victory-launcher setup.sh env.sh shaders.sh warm.sh run.sh
+   ./victory-launcher --check            # verify hardware & detected paths
+   ./victory-launcher --install-proton   # or ./setup.sh
+   ./victory-launcher --install-desktop  # add desktop menu entry
+   ./victory-launcher --install-bin      # optional: symlink ~/.local/bin/victory-launcher
+   ```
+
 The easiest way to configure and run **VIctory-Linux** is the bundled Qt6
 (`PySide6`) launcher, which also provides a full CLI mode:
 
@@ -124,6 +144,7 @@ The easiest way to configure and run **VIctory-Linux** is the bundled Qt6
 # Or use CLI shortcuts:
 ./victory-launcher --install-proton   # Install isolated Proton-VIctory-WriteWatch (with proton-writewatch-fast)
 ./victory-launcher --install-desktop  # Add VIctory-Linux Launcher to your desktop application menu
+./victory-launcher --install-bin      # Symlink ~/.local/bin/victory-launcher so it runs from anywhere
 ./victory-launcher --check            # Show detected CPU/GPU/display, Proton status, and paths
 ./victory-launcher --shaders          # Pre-translate all shaders ahead of time
 ./victory-launcher --warm             # Warm up the host PSO cache

@@ -495,14 +495,15 @@ def install_desktop_entry(log: LogFn = print) -> Path:
     """Create a `.desktop` application shortcut in `~/.local/share/applications/`."""
     apps_dir = Path.home() / ".local/share/applications"
     apps_dir.mkdir(parents=True, exist_ok=True)
-    launcher_bin = repo_root() / "victory-launcher"
+    root = repo_root().resolve()
+    launcher_bin = root / "victory-launcher"
     desktop_file = apps_dir / "victory-linux-launcher.desktop"
     content = f"""[Desktop Entry]
 Type=Application
 Name=VIctory-Linux Launcher
 Comment=Launch Xbox Series titles on Linux with Custom Proton (proton-writewatch-fast)
 Exec="{launcher_bin}"
-Path={repo_root()}
+Path={root}
 Icon=applications-games
 Terminal=false
 Categories=Game;Utility;
@@ -511,3 +512,16 @@ Categories=Game;Utility;
     os.chmod(desktop_file, 0o755)
     log(f"[Desktop] Ярлык создан: {desktop_file} ✔")
     return desktop_file
+
+
+def install_bin_symlink(log: LogFn = print) -> Path:
+    """Create a `~/.local/bin/victory-launcher` symlink pointing to the resolved launcher script."""
+    bin_dir = Path.home() / ".local/bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    target = repo_root().resolve() / "victory-launcher"
+    link_path = bin_dir / "victory-launcher"
+    if link_path.exists() or link_path.is_symlink():
+        link_path.unlink()
+    link_path.symlink_to(target)
+    log(f"[Bin] Симлинк создан: {link_path} -> {target} ✔")
+    return link_path

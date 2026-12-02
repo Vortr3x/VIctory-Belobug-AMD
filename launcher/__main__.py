@@ -11,6 +11,7 @@ from .config import LauncherState, auto_detect_paths, detect_system_info, valida
 from .proton_installer import (
     check_custom_proton_status,
     init_or_repair_prefix,
+    install_bin_symlink,
     install_custom_proton,
     install_desktop_entry,
 )
@@ -55,6 +56,11 @@ def run_cli(args: argparse.Namespace) -> int:
 
     if args.install_desktop:
         install_desktop_entry(log=print)
+        if not args.install_bin:
+            return 0
+
+    if args.install_bin:
+        install_bin_symlink(log=print)
         return 0
 
     action = "shaders" if args.shaders else ("warm" if args.warm else "run")
@@ -90,6 +96,7 @@ def main() -> int:
     parser.add_argument("--proton-mode", choices=["auto", "source", "file"], default="auto", help="How to acquire patched ntdll.so")
     parser.add_argument("--ntdll-file", default="", help="Path to patched ntdll.so when --proton-mode=file")
     parser.add_argument("--install-desktop", action="store_true", help="Create .desktop menu entry")
+    parser.add_argument("--install-bin", action="store_true", help="Create ~/.local/bin/victory-launcher symlink")
     parser.add_argument("--launch", action="store_true", help="Launch the game directly using saved profile")
     parser.add_argument("--shaders", action="store_true", help="Run `victory shaders` offline precompilation")
     parser.add_argument("--warm", action="store_true", help="Run `victory warm --used` pipeline cache warmup")

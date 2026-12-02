@@ -113,6 +113,26 @@ test_titles = []
 
 ## Быстрый старт: Linux GUI-лаунчер
 
+### Установка лаунчера
+
+1. **Установи Python 3 и PySide6 (Qt6):**
+   - **Arch / CachyOS / SteamOS / Manjaro:** `sudo pacman -S python pyside6`
+   - **Ubuntu / Debian / Mint / Pop!_OS:** `sudo apt install python3-pyside6.qtcore python3-pyside6.qtgui python3-pyside6.qtwidgets`
+     *(либо изолированный venv, который `victory-launcher` подхватывает автоматически: `python3 -m venv .venv-launcher && .venv-launcher/bin/pip install PySide6`)*
+   - **Fedora:** `sudo dnf install python3-pyside6`
+2. **Опциональные (рекомендуемые) утилиты (`gamescope`, `mangohud`, `gamemode`):**
+   - **Arch:** `sudo pacman -S gamescope mangohud gamemode`
+   - **Ubuntu / Debian:** `sudo apt install gamescope mangohud gamemode`
+   - **Fedora:** `sudo dnf install gamescope mangohud gamemode`
+3. **Настройка и интеграция в систему одной командой:**
+   ```bash
+   chmod +x victory-launcher setup.sh env.sh shaders.sh warm.sh run.sh
+   ./victory-launcher --check            # проверить железо и автопоиск путей
+   ./victory-launcher --install-proton   # или ./setup.sh
+   ./victory-launcher --install-desktop  # добавить ярлык в меню приложений
+   ./victory-launcher --install-bin      # опционально: симлинк ~/.local/bin/victory-launcher
+   ```
+
 Самый простой способ настроить и запустить **VIctory-Linux** — встроенный
 графический лаунчер на Qt6 (`PySide6`), который также работает в CLI-режиме:
 
@@ -123,6 +143,7 @@ test_titles = []
 # Или использовать команды CLI:
 ./victory-launcher --install-proton   # Установить изолированный Proton-VIctory-WriteWatch (с proton-writewatch-fast)
 ./victory-launcher --install-desktop  # Добавить ярлык VIctory-Linux Launcher в меню приложений
+./victory-launcher --install-bin      # Симлинк ~/.local/bin/victory-launcher для запуска из любой папки
 ./victory-launcher --check            # Показать найденный CPU/GPU/монитор, статус Proton и пути
 ./victory-launcher --shaders          # Заранее перевести все шейдеры
 ./victory-launcher --warm             # Прогреть кэш пайплайнов (PSO)

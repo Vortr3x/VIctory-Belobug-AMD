@@ -166,6 +166,14 @@ TR: dict[str, dict[str, str]] = {
         "env_add": "+ Добавить",
         "env_del": "− Удалить",
         "copy_cmd": "Копировать команду",
+        "ph_ntdll_file": "Опционально: путь к патченному ntdll.so",
+        "ph_vkd3d_dir": "Папка Release -O3 vkd3d-proton (предпочитает build-rel-latest)",
+        "ph_vkd3d_cfg": "Например: dxr11 (пусто = по умолчанию)",
+        "ph_radv_perf": "Пусто = стандарт (оставьте ReBAR ВКЛ — не задавайте nosam)",
+        "ph_extra_args": "Доп. аргументы игры (после --)",
+        "pm_auto": "auto (staged v3 → GitHub Release → сборка из исходников)",
+        "pm_source": "source (ValveSoftware/wine + proton-writewatch-fast.patch)",
+        "pm_file": "file (указать готовый ntdll.so вручную)",
         # Page 5 — Log & Telemetry
         "log_title": "Лог и телеметрия",
         "log_sub": "Живые метрики кадров, draw calls и вывод Wine / VIctory в реальном времени",
@@ -174,6 +182,10 @@ TR: dict[str, dict[str, str]] = {
         "kpi_draws": "DRAW CALLS",
         "kpi_state": "СОСТОЯНИЕ",
         "log_filter": "Фильтр:",
+        "log_f_all": "Все строки",
+        "log_f_fps": "Только FPS / кадры",
+        "log_f_warn": "Только WARN / ERROR",
+        "autoscroll": "Автопрокрутка",
         "log_clear": "Очистить",
         "log_copy": "Копировать",
         "log_save": "Сохранить...",
@@ -181,6 +193,11 @@ TR: dict[str, dict[str, str]] = {
         "status_running": "Запущено",
         "status_saved": "Профиль сохранён",
         "status_copied": "Скопировано в буфер",
+        "status_desktop": "Ярлык создан",
+        "dlg_busy": "Дождитесь завершения текущей задачи.",
+        "dlg_install_proton": "Proton-VIctory-WriteWatch ещё не установлен.\nУстановить его автоматически сейчас и запустить игру?",
+        "dlg_no_file": "Файл не найден",
+        "save_log_title": "Сохранить лог",
     },
     "en": {
         "title": "VIctory-Linux",
@@ -281,6 +298,14 @@ TR: dict[str, dict[str, str]] = {
         "env_add": "+ Add",
         "env_del": "− Remove",
         "copy_cmd": "Copy Command",
+        "ph_ntdll_file": "Optional: custom patched ntdll.so",
+        "ph_vkd3d_dir": "Release -O3 vkd3d-proton dir (prefers build-rel-latest)",
+        "ph_vkd3d_cfg": "e.g. dxr11 (empty = default)",
+        "ph_radv_perf": "Empty = default (keep ReBAR ON — never set nosam)",
+        "ph_extra_args": "Optional title args after --",
+        "pm_auto": "auto (staged v3 → GitHub Release → build from source)",
+        "pm_source": "source (ValveSoftware/wine + proton-writewatch-fast.patch)",
+        "pm_file": "file (custom ntdll.so)",
         # Page 5 — Log & Telemetry
         "log_title": "Live Log and Telemetry",
         "log_sub": "Real-time frame pacing, draw counts, and Wine / VIctory output",
@@ -289,6 +314,10 @@ TR: dict[str, dict[str, str]] = {
         "kpi_draws": "DRAW CALLS",
         "kpi_state": "STATE",
         "log_filter": "Filter:",
+        "log_f_all": "All",
+        "log_f_fps": "FPS / Frames",
+        "log_f_warn": "WARN / ERROR",
+        "autoscroll": "Auto-scroll",
         "log_clear": "Clear",
         "log_copy": "Copy",
         "log_save": "Save...",
@@ -296,6 +325,11 @@ TR: dict[str, dict[str, str]] = {
         "status_running": "Running",
         "status_saved": "Profile saved",
         "status_copied": "Copied to clipboard",
+        "status_desktop": "Desktop entry created",
+        "dlg_busy": "Another task is currently running.",
+        "dlg_install_proton": "Proton-VIctory-WriteWatch is not installed yet.\nInstall it automatically now and launch?",
+        "dlg_no_file": "File not found",
+        "save_log_title": "Save Log",
     },
 }
 
@@ -1965,6 +1999,18 @@ class LauncherWindow(QMainWindow):
         self.btn_log_clear.setText(self.t("log_clear"))
         self.btn_log_copy.setText(self.t("log_copy"))
         self.btn_log_save.setText(self.t("log_save"))
+        self.chk_autoscroll.setText(self.t("autoscroll"))
+        self.cmb_log_filter.setItemText(0, self.t("log_f_all"))
+        self.cmb_log_filter.setItemText(1, self.t("log_f_fps"))
+        self.cmb_log_filter.setItemText(2, self.t("log_f_warn"))
+        self.cmb_proton_mode.setItemText(0, self.t("pm_auto"))
+        self.cmb_proton_mode.setItemText(1, self.t("pm_source"))
+        self.cmb_proton_mode.setItemText(2, self.t("pm_file"))
+        self.ed_ntdll_file.setPlaceholderText(self.t("ph_ntdll_file"))
+        self.ed_vkd3d_dir.setPlaceholderText(self.t("ph_vkd3d_dir"))
+        self.ed_vkd3d_cfg.setPlaceholderText(self.t("ph_vkd3d_cfg"))
+        self.ed_radv_perf.setPlaceholderText(self.t("ph_radv_perf"))
+        self.ed_extra_args.setPlaceholderText(self.t("ph_extra_args"))
 
         self._update_dump_badge()
         self._refresh_stack_health()
@@ -2102,6 +2148,18 @@ class LauncherWindow(QMainWindow):
             self._append_env_row(item.get("key", ""), item.get("value", ""), item.get("enabled", True))
 
         self._loading_ui = False
+        for ed in (
+            self.ed_game_exe,
+            self.ed_victory_exe,
+            self.ed_cache_dir,
+            self.ed_data_dir,
+            self.ed_wine_prefix,
+            self.ed_active_proton,
+            self.ed_mesa_icd,
+            self.ed_vkd3d_dir,
+            self.ed_ffx_dir,
+        ):
+            ed.setCursorPosition(0)
         self._update_dump_badge()
         self._refresh_stack_health()
         self._update_cmd_preview()
@@ -2429,17 +2487,25 @@ class LauncherWindow(QMainWindow):
             _repolish(self.pill_hc_mesa, "PillMuted")
             self.lbl_hc_mesa_s.setText("Wave-4 fallback path")
 
-        details = (
-            f"Custom Proton: {st.custom_dir}\n"
-            f"Installed:     {'YES' if st.installed else 'NO'}  |  WriteWatch v3: {'YES' if st.patched else 'NO'}\n"
-            f"Base Proton:   {st.base_dir or 'Not found'} ({st.base_version or '—'})\n"
-            f"ntdll.so hash: {st.ntdll_sha256 or '—'}  |  Source: {st.source_note or '—'}"
-        )
+        if self.lang == "ru":
+            details = (
+                f"Кастомный Proton: {st.custom_dir}\n"
+                f"Установлен:       {'ДА' if st.installed else 'НЕТ'}  |  Патч WriteWatch v3: {'ДА' if st.patched else 'НЕТ'}\n"
+                f"Базовый Proton:   {st.base_dir or 'Не найден'} ({st.base_version or '—'})\n"
+                f"Хэш ntdll.so:     {st.ntdll_sha256 or '—'}  |  Источник: {st.source_note or '—'}"
+            )
+        else:
+            details = (
+                f"Custom Proton: {st.custom_dir}\n"
+                f"Installed:     {'YES' if st.installed else 'NO'}  |  WriteWatch v3: {'YES' if st.patched else 'NO'}\n"
+                f"Base Proton:   {st.base_dir or 'Not found'} ({st.base_version or '—'})\n"
+                f"ntdll.so hash: {st.ntdll_sha256 or '—'}  |  Source: {st.source_note or '—'}"
+            )
         self.lbl_proton_details.setText(details)
 
     def _run_background_task(self, title: str, fn, on_done=None) -> None:
         if self._task_thread is not None or self._proc_thread is not None:
-            QMessageBox.warning(self, "VIctory-Linux", "Another task is currently running.")
+            QMessageBox.warning(self, "VIctory-Linux", self.t("dlg_busy"))
             return
         self.set_page(4)
         self._append_log(f"═══ {title} ═══")
@@ -2508,7 +2574,7 @@ class LauncherWindow(QMainWindow):
 
     def _install_desktop(self) -> None:
         desktop = install_desktop_entry(log=self._append_log)
-        self.lbl_status.setText(f".desktop: {desktop.name}")
+        self.lbl_status.setText(f"{self.t('status_desktop')}: {desktop.name}")
 
     # ── Process Execution (Run / Shaders / Warm) ──────────────────────────────
 
@@ -2530,7 +2596,7 @@ class LauncherWindow(QMainWindow):
                 ans = QMessageBox.question(
                     self,
                     "Proton-VIctory-WriteWatch",
-                    "Proton-VIctory-WriteWatch is not installed yet.\nInstall it automatically now and launch?",
+                    self.t("dlg_install_proton"),
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 )
                 if ans == QMessageBox.StandardButton.Yes:
@@ -2538,10 +2604,10 @@ class LauncherWindow(QMainWindow):
                 return
 
         if not Path(prof.victory_exe).is_file():
-            QMessageBox.warning(self, "victory.exe", f"File not found:\n{prof.victory_exe}")
+            QMessageBox.warning(self, "victory.exe", f"{self.t('dlg_no_file')}:\n{prof.victory_exe}")
             return
         if action == "run" and not Path(prof.game_exe).is_file():
-            QMessageBox.warning(self, "game_scarlett_master.exe", f"File not found:\n{prof.game_exe}")
+            QMessageBox.warning(self, "game_scarlett_master.exe", f"{self.t('dlg_no_file')}:\n{prof.game_exe}")
             return
 
         spec = build_launch_spec(prof, action=action)
@@ -2640,7 +2706,7 @@ class LauncherWindow(QMainWindow):
 
     def _save_log(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save Log", str(Path.home() / "victory-linux.log"), "Logs (*.log *.txt)"
+            self, self.t("save_log_title"), str(Path.home() / "victory-linux.log"), "Logs (*.log *.txt)"
         )
         if path:
             Path(path).write_text("\n".join(self._all_log_lines) + "\n", encoding="utf-8")
