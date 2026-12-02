@@ -20,8 +20,9 @@ use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, ResetWriteWatch,
+    SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -31,6 +32,8 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
+
+mod bind;
 
 const MIB: usize = 1 << 20;
 
@@ -68,12 +71,16 @@ const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// the title's BVH builder refuses one above; the title asks for its GPU heap
 /// with no field). Decision 0001.
 fn address_range(flags: u64) -> (usize, usize) {
+    let space = victory_gpu::um::enabled().then_some(victory_gpu::um::SPACE);
     let bits = match (flags & ADDRESS_32BIT, flags >> 12 & 7) {
         (0, 0) => 40,
         (0, field) => 47 - field,
-        _ => return (0, u32::MAX as usize),
+        _ => return (space.map_or(0, |s| s.0), u32::MAX as usize),
     };
-    (1 << 32, (1 << bits) - 1)
+    (
+        1 << 32,
+        ((1 << bits) - 1).min(space.map_or(usize::MAX, |s| s.1 - 1)),
+    )
 }
 
 /// Console GPU-read-only protection bits (`0x1000` read-only, `0x8000`
@@ -128,9 +135,30 @@ pub extern "system" fn XMemVirtualAlloc(
         }
         protect = PAGE_NOACCESS;
     }
+    let um_on = victory_gpu::um::enabled();
+    let combined = asked & 0x400 != 0;
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
+    }
+    let backed = um_on
+        && !placeholder
+        && base.is_null()
+        && kind & MEM_COMMIT != 0
+        && kind & MEM_RESERVE_PLACEHOLDER == 0
+        && protect == PAGE_READWRITE
+        && size >= PAGE
+        && size.is_multiple_of(4096);
+    let reserved = um_on && kind & MEM_RESERVE_PLACEHOLDER != 0;
+    let spanned = um_on && base.is_null() && (backed || reserved);
+    let asked_size = size;
+    let size = if spanned {
+        size.next_multiple_of(victory_gpu::um::CELL)
+    } else {
+        size
+    };
+    if spanned {
+        requirements.Alignment = victory_gpu::um::CELL;
     }
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
@@ -197,10 +225,29 @@ pub extern "system" fn XMemVirtualAlloc(
         }
         victory_gpu::title_memory_gpu_readonly(at as usize, size, is_gpu_readonly(asked));
         // Write-combined: memory the title's CPU writes and does not read.
-        if asked & 0x400 != 0 {
+        if combined {
             victory_gpu::title_memory_write_combined(at as usize, size);
         }
+        if spanned {
+            victory_gpu::um::span(at as usize, size);
+            if reserved {
+                victory_gpu::um::lazy::reserved(at as usize, size);
+            }
+        }
+        if !base.is_null() && kind & MEM_COMMIT != 0 {
+            victory_gpu::um::lazy::eager(at as usize, size, true);
+        }
+        if backed {
+            back(at as usize, asked_size.next_multiple_of(4096), combined);
+        }
+        if um_on && placeholder && combined {
+            COMBINED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(at as usize, size);
+        }
     }
+    let size = asked_size;
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
@@ -209,6 +256,57 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
+}
+
+static BACKED: Mutex<BTreeMap<usize, (usize, u32)>> = Mutex::new(BTreeMap::new());
+
+/// The title's reservations for physical pages that it asked for as
+/// write-combined: base and bytes.
+static COMBINED: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+fn combined_at(at: usize) -> bool {
+    COMBINED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .range(..=at)
+        .next_back()
+        .is_some_and(|(&base, &size)| at - base < size)
+}
+
+fn back(at: usize, size: usize, combined: bool) {
+    let Some((id, _)) = victory_gpu::um::pool(size as u64, combined, combined) else {
+        tracing::warn!(
+            at = format_args!("{at:#x}"),
+            size,
+            "unified memory: no pool for committed graphics memory; copies there as before"
+        );
+        victory_gpu::um::refuse();
+        return;
+    };
+    if !victory_gpu::um::alias(id, 0, size, at) {
+        tracing::warn!(
+            at = format_args!("{at:#x}"),
+            size,
+            "unified memory: committed graphics memory not shown by the driver; copies there as before"
+        );
+        victory_gpu::um::pool_gone(id);
+        victory_gpu::um::refuse();
+        return;
+    }
+    // SAFETY: `at..at+size` is write-watched committed memory we just aliased.
+    unsafe { ResetWriteWatch(at as *const c_void, size) };
+    BACKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(at, (size, id));
+}
+
+fn unback(at: usize) {
+    let Some((size, id)) = BACKED.lock().unwrap_or_else(|e| e.into_inner()).remove(&at) else {
+        return;
+    };
+    victory_gpu::um::unalias(at, size);
+    victory_gpu::um::pool_gone(id);
 }
 
 /// What the title asks its memory to be (the console's protection, with the
@@ -260,6 +358,18 @@ pub extern "system" fn XMemVirtualQuery(
             return 0;
         }
         let info = &mut *out;
+        let page = address as usize & !(PAGE - 1);
+        if info.host.State != MEM_COMMIT
+            && process == GetCurrentProcess()
+            && victory_gpu::um::lazy::state(page) == victory_gpu::um::lazy::Kind::Pending
+        {
+            const MEM_PRIVATE: u32 = 0x2_0000;
+            info.host.BaseAddress = page as *mut c_void;
+            info.host.RegionSize = victory_gpu::um::lazy::bound_run(page, 1 << 30).max(PAGE);
+            info.host.State = MEM_COMMIT;
+            info.host.Protect = PAGE_READWRITE;
+            info.host.Type = MEM_PRIVATE;
+        }
         info.flags = if info.host.State == MEM_COMMIT {
             GRAPHICS
         } else {
@@ -345,6 +455,24 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
+    if victory_gpu::um::enabled() && attributes & ALLOC_32BIT == 0 && size >= PAGE {
+        let align = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f).max(4);
+        if align <= victory_gpu::um::CELL
+            && let Some(total) = size.checked_add(align)
+        {
+            let block = allocate_unified(total);
+            if !block.is_null() {
+                // SAFETY: `block` holds `align` (at least `HEADER`) + `size` bytes.
+                unsafe {
+                    let user = block.cast::<u8>().add(align);
+                    user.sub(HEADER)
+                        .cast::<[usize; 2]>()
+                        .write([UNIFIED_BLOCK, align]);
+                    return user.cast();
+                }
+            }
+        }
+    }
     if attributes & ALLOC_32BIT != 0 {
         return XMemVirtualAlloc(
             std::ptr::null_mut(),
@@ -399,6 +527,14 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        if size == UNIFIED_BLOCK {
+            let block = user.sub(align);
+            victory_gpu::title_memory_freed(block as usize, 0);
+            unback(block as usize);
+            victory_gpu::um::span_gone(block as usize);
+            VirtualFree(block.cast(), 0, MEM_RELEASE);
+            return;
+        }
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -417,9 +553,20 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 // mapping is a view of consecutive slices in place of a host placeholder.
 
 const PAGE: usize = 64 << 10;
+const UNIFIED_HANDLE: usize = 0x7556_0000_0000;
+const UNIFIED_BLOCK: usize = usize::MAX;
+
+/// Where a Unified Memory section's pool lies: it may still move to the card
+/// until its pages are first mapped or written.
+struct UmHome {
+    window: usize,
+    settled: bool,
+}
 
 struct Section {
     handle: HANDLE,
+    um: Option<u32>,
+    um_home: Mutex<UmHome>,
     pages: usize,
     /// A view of the whole section, kept ([`Section::window`]); 0 if the
     /// host gave none.
@@ -481,6 +628,11 @@ impl Section {
     /// costs that once per page.
     /// `VICTORY_SECTION_WINDOW=0`: a view for each write, as before.
     fn window(&self, index: usize, n: usize) -> Option<usize> {
+        if self.um.is_some() {
+            let mut home = self.um_home.lock().unwrap_or_else(|e| e.into_inner());
+            home.settled = true;
+            return (index + n <= self.pages && home.window != 0).then(|| home.window + index * PAGE);
+        }
         use std::sync::atomic::Ordering;
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
         static ON: LazyLock<bool> =
@@ -520,6 +672,22 @@ impl Section {
 }
 
 impl Section {
+    /// Called before pages of a Unified Memory section are first mapped at `at`:
+    /// memory the title maps write-combined moves to the card before first use.
+    fn settle(&self, at: usize) {
+        let Some(id) = self.um else {
+            return;
+        };
+        let mut home = self.um_home.lock().unwrap_or_else(|e| e.into_inner());
+        if std::mem::replace(&mut home.settled, true) || !combined_at(at) {
+            return;
+        }
+        if let Some(window) = victory_gpu::um::pool_to_card(id) {
+            home.window = window;
+            victory_gpu::um::lazy::warm_pool(id);
+        }
+    }
+
     /// Commits the pages from `index` on that a view at `base` shows, unless
     /// all of them are ([`lean`]): committed for one view is for all.
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
@@ -554,6 +722,11 @@ unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
+        if let Some(id) = self.um {
+            victory_gpu::title_memory_section_gone(self.handle as usize);
+            victory_gpu::um::pool_gone(id);
+            return;
+        }
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
         if let Some(&base) = self.window.get()
             && base != 0
@@ -600,6 +773,8 @@ enum PrivateKind {
 struct Physical {
     /// Mapped views by address: their length and what they show.
     views: BTreeMap<usize, (usize, Slice)>,
+    /// Mapped 64 KiB pages when Unified Memory (`um::lazy`) is active.
+    um_views: HashMap<usize, Slice>,
     /// Placeholders that are some view's own, left by its unmapping: address
     /// and length. The title may have joined one with others since.
     holes: HashMap<usize, usize>,
@@ -779,6 +954,54 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
+    if victory_gpu::um::enabled() {
+        let Some((id, window)) = victory_gpu::um::pool(size as u64, false, true) else {
+            victory_gpu::um::refuse();
+            tracing::warn!(
+                mb = size >> 20,
+                flags = format_args!("{flags:#x}"),
+                "XMemAllocatePhysicalPages: the card driver could not back the pages"
+            );
+            // SAFETY: checked non-null.
+            unsafe { count.write(0) };
+            return 0;
+        };
+        tracing::info!(
+            mb = size >> 20,
+            flags = format_args!("{flags:#x}"),
+            "XMemAllocatePhysicalPages (unified memory)"
+        );
+        let handle = (UNIFIED_HANDLE | id as usize) as HANDLE;
+        victory_gpu::title_memory_section(handle as usize, size as u64, true);
+        victory_gpu::um::lazy::warm_pool(id);
+        let section = Arc::new(Section {
+            handle,
+            um: Some(id),
+            um_home: Mutex::new(UmHome { window, settled: false }),
+            pages: n,
+            window: std::sync::OnceLock::new(),
+            committed: Box::new([]),
+            has_section_data: Box::new([]),
+            private_mapped: Box::new([]),
+            active_writes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut table = page_table_mut();
+        let first = table.next_page;
+        table.next_page += n * FRAMES;
+        for index in 0..n {
+            let slice = Slice {
+                section: section.clone(),
+                index,
+            };
+            table.pages.insert(first + index * FRAMES, slice);
+        }
+        drop(table);
+        for index in 0..n {
+            // SAFETY: the title passes room for `n` page numbers.
+            unsafe { pages.add(index).write(first + index * FRAMES) };
+        }
+        return 1;
+    }
     // A pagefile-backed section of `size` bytes, its pages committed when
     // first mapped or written (`commit`): the title asks for 6.1
     // GiB at once, which a busy host often cannot commit (error 1450).
@@ -814,6 +1037,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
     let section = Arc::new(Section {
         handle,
+        um: None,
+        um_home: Mutex::new(UmHome { window: 0, settled: true }),
         pages: n,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
@@ -980,7 +1205,11 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     let Some(runs) = runs(pages, offset, data.len()) else {
         return false;
     };
-    let _write_guard = ensure_section_runs(&runs);
+    let _write_guard = if runs.iter().any(|(s, _)| s.section.um.is_none()) {
+        Some(ensure_section_runs(&runs))
+    } else {
+        None
+    };
     let (mut within, mut done) = (offset % PAGE, 0);
     for (slice, n) in &runs {
         let k = (n * PAGE - within).min(data.len() - done);
@@ -1006,7 +1235,7 @@ pub(crate) struct PageWindow {
     view: Window,
     within: usize,
     len: usize,
-    _write_guard: SectionWriteGuard,
+    _write_guard: Option<SectionWriteGuard>,
 }
 
 enum Window {
@@ -1016,6 +1245,13 @@ enum Window {
 }
 
 impl PageWindow {
+    pub(crate) fn on_card(&self) -> bool {
+        match &self.view {
+            Window::Kept(at, _) => victory_gpu::um::window_on_card(*at + self.within, self.len),
+            Window::Own(_) => false,
+        }
+    }
+
     pub(crate) fn bytes(&mut self) -> &mut [u8] {
         let (within, len) = (self.within, self.len);
         match &mut self.view {
@@ -1035,7 +1271,11 @@ impl PageWindow {
 /// reports.
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
     let runs = runs(pages, offset, len)?;
-    let write_guard = ensure_section_runs(&runs);
+    let write_guard = if runs.iter().any(|(s, _)| s.section.um.is_none()) {
+        Some(ensure_section_runs(&runs))
+    } else {
+        None
+    };
     let [(slice, n)] = runs.as_slice() else {
         return None;
     };
@@ -1411,6 +1651,54 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
+    if victory_gpu::um::enabled() {
+        let mut costed = Costed::begin(Some(n));
+        let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
+        let _busy = Busy::begin();
+        let mut physical = physical();
+        if let Some(costed) = &mut costed {
+            costed.waited = costed.started.elapsed().as_nanos() as u64;
+        }
+        let _changing = victory_gpu::title_memory_remapping();
+        if !base.is_multiple_of(PAGE) || n == 0 {
+            if n == 0 {
+                return address;
+            }
+            tracing::warn!(
+                address = format_args!("{base:#x}"),
+                n,
+                "XMemMapPhysicalPages: not whole pages"
+            );
+            return std::ptr::null_mut();
+        }
+        let ops = match &pages {
+            Some(numbers) => {
+                let table = page_table();
+                let ops = numbers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        table
+                            .pages
+                            .get(p)
+                            .cloned()
+                            .map(|s| UmOp::new(base + i * PAGE, Some(s)))
+                    })
+                    .collect::<Option<Vec<_>>>();
+                let Some(ops) = ops else {
+                    tracing::warn!("XMemMapPhysicalPages: unknown page");
+                    return std::ptr::null_mut();
+                };
+                ops
+            }
+            None => (0..n).map(|i| UmOp::new(base + i * PAGE, None)).collect(),
+        };
+        return if bind::apply(&mut physical, ops) {
+            address
+        } else {
+            std::ptr::null_mut()
+        };
+    }
     if (port_on() || port_private_on())
         && let Some(pages) = &pages
     {
@@ -1494,6 +1782,44 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     lift_thread();
+    if victory_gpu::um::enabled() && n > 1 {
+        let wanted: Vec<(usize, usize)> = (0..n)
+            // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+            .map(|i| unsafe {
+                (
+                    *addresses.add(i) as usize,
+                    if pages.is_null() { 0 } else { *pages.add(i) },
+                )
+            })
+            .collect();
+        if wanted.iter().all(|(at, _)| at.is_multiple_of(PAGE)) {
+            let mut i = 0;
+            while i < n {
+                let (base, page) = wanted[i];
+                let mut j = i + 1;
+                while j < n
+                    && j - i < GROUP
+                    && wanted[j].0 == base + (j - i) * PAGE
+                    && (wanted[j].1 == 0) == (page == 0)
+                {
+                    j += 1;
+                }
+                let numbers =
+                    (page != 0).then(|| wanted[i..j].iter().map(|v| v.1).collect::<Vec<_>>());
+                if XMemMapPhysicalPages(
+                    base as *mut _,
+                    j - i,
+                    numbers.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+                )
+                .is_null()
+                {
+                    return 0;
+                }
+                i = j;
+            }
+            return 1;
+        }
+    }
     if side_by_side() > 1 && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)
@@ -1549,6 +1875,45 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
         {
             return false;
         }
+    }
+    if victory_gpu::um::enabled() {
+        let mut ok = true;
+        let planned: Vec<(usize, Option<Slice>)> = {
+            let physical = physical();
+            let mut given: HashMap<usize, Option<Slice>> = HashMap::new();
+            let mut list = Vec::new();
+            for &(to, from, len) in ranges {
+                let (to, from, len) = (to as usize, from as usize, len as usize);
+                for k in (0..len).step_by(PAGE) {
+                    let dst = to + k;
+                    let src = (from != 0).then_some(from + k);
+                    let slice = src.and_then(|src| match given.get(&src) {
+                        Some(slice) => slice.clone(),
+                        None => physical.um_views.get(&src).cloned(),
+                    });
+                    ok &= src.is_none() || slice.is_some();
+                    given.insert(dst, slice.clone());
+                    list.push((dst, slice));
+                }
+            }
+            list
+        };
+        let mut at = 0;
+        while at < planned.len() {
+            let mut physical = physical();
+            let mut ops: Vec<UmOp> = Vec::new();
+            let mut touched = std::collections::HashSet::new();
+            for (to, slice) in &planned[at..] {
+                if ops.len() == GROUP || !touched.insert(*to) {
+                    break;
+                }
+                ops.push(UmOp::new(*to, slice.clone()));
+                at += 1;
+            }
+            let _changing = victory_gpu::title_memory_remapping();
+            ok &= bind::apply(&mut physical, ops);
+        }
+        return ok;
     }
     let mut ok = true;
     let todo: BTreeMap<usize, Option<Slice>> = {
@@ -3060,6 +3425,18 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     moved.into()
 }
 
+/// A page of address space to bind or unbind under Unified Memory.
+struct UmOp {
+    at: usize,
+    slice: Option<Slice>,
+}
+
+impl UmOp {
+    fn new(at: usize, slice: Option<Slice>) -> UmOp {
+        UmOp { at, slice }
+    }
+}
+
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
@@ -3078,6 +3455,12 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         if free_len > 0 {
             victory_gpu::title_memory_freeing(at, free_len);
         }
+        if kind & MEM_RELEASE != 0 {
+            unback(at);
+            victory_gpu::um::span_gone(at);
+            COMBINED.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
+        }
+        victory_gpu::um::lazy::eager(at, size, false);
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(r_at, r_len)| {
             if free_len == 0 {
                 r_at != at
@@ -3091,12 +3474,74 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     unsafe { VirtualFree(address, size, kind) }
 }
 
+fn reserve_unified(size: usize, kind: u32) -> *mut c_void {
+    let space = victory_gpu::um::SPACE;
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: (1usize << 32) as *mut c_void,
+        HighestEndingAddress: (space.1 - 1) as *mut c_void,
+        Alignment: victory_gpu::um::CELL,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: stack-local parameter outlives `VirtualAlloc2`.
+    unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null_mut(),
+            size.next_multiple_of(victory_gpu::um::CELL),
+            kind,
+            PAGE_READWRITE,
+            &mut parameter,
+            1,
+        )
+    }
+}
+
+fn allocate_unified(size: usize) -> *mut c_void {
+    let at = reserve_unified(size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH);
+    if !at.is_null() {
+        victory_gpu::title_memory_allocated(at as usize, size);
+        victory_gpu::um::span(at as usize, size.next_multiple_of(victory_gpu::um::CELL));
+        back(at as usize, size.next_multiple_of(4096), false);
+    }
+    at
+}
+
+extern "system" fn title_virtual_alloc(
+    address: *mut c_void,
+    size: usize,
+    kind: u32,
+    protect: u32,
+) -> *mut c_void {
+    if victory_gpu::um::enabled() {
+        let backed = address.is_null()
+            && kind & MEM_COMMIT != 0
+            && kind & !(MEM_COMMIT | MEM_RESERVE | MEM_WRITE_WATCH | 0x10_0000) == 0
+            && protect == PAGE_READWRITE
+            && size >= PAGE;
+        if backed {
+            let at = allocate_unified(size);
+            if !at.is_null() {
+                return at;
+            }
+        }
+    }
+    // SAFETY: the title's own arguments.
+    let at = unsafe { VirtualAlloc(address, size, kind, protect) };
+    if !at.is_null() && !address.is_null() && kind & MEM_COMMIT != 0 {
+        victory_gpu::um::lazy::eager(at as usize, size, true);
+    }
+    at
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
         exports: vec![
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
+            crate::HleExport { name: "VirtualAlloc", address: title_virtual_alloc as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
             hle_export!(XMemAllocDefault),

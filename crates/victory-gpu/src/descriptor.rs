@@ -1296,6 +1296,8 @@ fn words_for(view: View) -> [u32; 2] {
     if inline() {
         match &view {
             View::Constant(address, size) => {
+                #[cfg(windows)]
+                crate::um::cpu_pointer(*address, u64::from(*size), "inline constant descriptor");
                 if let Some(words) = constant_words(*address, *size) {
                     NAMED_WHOLE[0].fetch_add(1, Relaxed);
                     return words;
@@ -1303,6 +1305,12 @@ fn words_for(view: View) -> [u32; 2] {
             }
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
+                #[cfg(windows)]
+                if resource[0] == 1 {
+                    crate::um::cpu_pointer(address, 1, "inline placed buffer descriptor");
+                } else {
+                    crate::um::cpu_ask(address, 1, "inline placed texture descriptor");
+                }
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
                     let known = views_read().shape_index.get(&shape).copied();

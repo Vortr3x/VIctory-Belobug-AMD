@@ -1602,6 +1602,12 @@ fn view_home(
     if !off_elements(offset, stride, raw, element, has_raw_twins) {
         return shadow;
     }
+    let unit = if stride > 0 { u64::from(stride) } else if raw { 4 } else { element };
+    if shadow.in_place()
+        && let Some(phased) = crate::shadow::phase(&shadow, unit, offset)
+    {
+        return phased;
+    }
     crate::shadow::exact(start, len).unwrap_or(shadow)
 }
 
@@ -3865,6 +3871,7 @@ fn write_view_address(data: usize, index: u32, view: Option<&View>) {
         return;
     }
     let address = view.and_then(view_address).unwrap_or(0);
+    crate::um::cpu_pointer(address, 1, "descriptor shader pointer");
     let at = (data + VIEW_ADDRESSES as usize) as *mut u32;
     // SAFETY: inside the mapping (`SLOT_STRIDES_BYTES`); shaders read it
     // while we write (each dword is one the slot had or has).

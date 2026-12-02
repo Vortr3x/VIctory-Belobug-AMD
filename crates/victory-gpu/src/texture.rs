@@ -1654,7 +1654,10 @@ impl Staging {
             }
             return size;
         }
-        if through_copy() {
+        let start = self.memory as usize;
+        let window = crate::um::lazy::linear(start, size);
+        let scattered = window.is_none() && crate::um::lazy::there(start, size).is_some();
+        if through_copy() || scattered || crate::um::touches_card(start, size) {
             return with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
@@ -1671,9 +1674,9 @@ impl Staging {
                 size
             });
         }
-        // SAFETY: committed memory of the texture's layout size, and it
-        // stays committed while `_mapped` is held.
-        let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
+        // SAFETY: committed memory of the texture's layout size (or its backing
+        // UM pool window when lazily mapped in RAM), kept alive while `_mapped` is held.
+        let tiled = unsafe { std::slice::from_raw_parts(window.map_or(self.memory, |w| w as *const u8), size) };
         let hash = digest(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
@@ -1974,11 +1977,17 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {
-    if by_query() {
-        return committed_by_query(at, len);
-    }
     if len == 0 {
         return true;
+    }
+    if crate::um::resident(at as usize, len) {
+        return true;
+    }
+    if let Some(there) = crate::um::lazy::there(at as usize, len) {
+        return there;
+    }
+    if by_query() {
+        return committed_by_query(at, len);
     }
     let (there, of) = readable(at as usize, len, true);
     there == of
@@ -2007,6 +2016,36 @@ fn by_query() -> bool {
 /// A page that is committed and may not be read counts as not there, which
 /// is what the callers ask for: they read or write the memory next.
 fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
+    const KERNEL_PAGE: usize = 4096;
+    if !crate::um::lazy::touches(at, len) {
+        return readable_plain(at, len, all);
+    }
+    let of = at.saturating_add(len - 1) / KERNEL_PAGE - at / KERNEL_PAGE + 1;
+    let (mut there, mut done) = (0, 0);
+    while done < len {
+        let (piece, n) = crate::um::lazy::run(at + done, len - done);
+        let pages = (at + done + n - 1) / KERNEL_PAGE - (at + done) / KERNEL_PAGE + 1;
+        match piece {
+            crate::um::lazy::Piece::Through(_) => there += pages,
+            crate::um::lazy::Piece::Hole => {
+                if all {
+                    return (there, of);
+                }
+            }
+            crate::um::lazy::Piece::Plain => {
+                let (found, asked) = readable_plain(at + done, n, all);
+                there += found;
+                if all && found < asked {
+                    return (there, of);
+                }
+            }
+        }
+        done += n;
+    }
+    (there, of)
+}
+
+fn readable_plain(at: usize, len: usize, all: bool) -> (usize, usize) {
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const KERNEL_PAGE: usize = 4096;
@@ -2075,6 +2114,9 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     }
     let start = at as usize;
     let end = start.saturating_add(len);
+    if crate::um::resident(start, len) {
+        return len as u64;
+    }
     // Streamed textures lie in views of physical pages, of which the runtime
     // knows which are there: one look, where the host was asked for every
     // 64 KiB of the texture (and once more for each that is not there).

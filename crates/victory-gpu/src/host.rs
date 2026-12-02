@@ -8018,6 +8018,10 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        if shadow.in_place() {
+            crate::um::lazy::want(address, len);
+            crate::um::heat_from(address, len);
+        }
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
@@ -8038,6 +8042,10 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        if shadow.in_place() {
+            crate::um::lazy::want(address, len);
+            crate::um::heat_from(address, len);
+        }
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
@@ -9758,7 +9766,28 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
     while offset < len {
         let at = src.wrapping_add(offset);
         let to = dst.wrapping_add(offset);
-        let remaining = len - offset;
+        let mut remaining = len - offset;
+        if crate::um::lazy::touches(at as usize, remaining) {
+            let (piece, n) = crate::um::lazy::run(at as usize, remaining);
+            match piece {
+                crate::um::lazy::Piece::Through(_) => {
+                    if !read(at, to, n) {
+                        read_pieces(at, to, n);
+                    }
+                    offset += n;
+                    continue;
+                }
+                crate::um::lazy::Piece::Hole => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
+                    // SAFETY: this path is only used with a writable host destination.
+                    unsafe { to.write_bytes(0, n) };
+                    offset += n;
+                    continue;
+                }
+                crate::um::lazy::Piece::Plain => remaining = n,
+            }
+        }
         // SAFETY: the query inspects an address and fills a local structure.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         let size = unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) };
@@ -9868,6 +9897,14 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if crate::safecopy::on() {
+        if len >= 64 && crate::um::touches_card(src as usize, len) {
+            // SAFETY: destination holds `len` writable bytes; faults fail cleanly.
+            let whole = unsafe { crate::safecopy::read_wc(dst, src, len) };
+            if whole {
+                crate::um::VRAM_READ.fetch_add(len as u64, Ordering::Relaxed);
+            }
+            return whole;
+        }
         // SAFETY: the destination is mapped writable memory of `len` bytes;
         // a source page that is not there fails the copy.
         return unsafe { crate::safecopy::copy(dst, src, len) };
@@ -10245,6 +10282,9 @@ impl Meter {
                 "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
             );
             crate::shadow::exact_line(frames);
+            if let Some(line) = crate::um::line() {
+                tracing::info!("{line}");
+            }
             crate::descriptor::sync_line(frames);
             late_line(frames);
             crate::queue::behind_line(frames);

@@ -1196,10 +1196,12 @@ impl State {
     }
 
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        crate::um::cpu_ask(handle, 32, "recorded descriptor table");
         set(self.roots(compute), slot, Root::Table(handle));
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
+        crate::um::cpu_ask(address, 1, "recorded root CBV/SRV/UAV");
         set(self.roots(compute), slot, Root::View(address));
     }
 
@@ -1598,6 +1600,16 @@ impl State {
             if v.address == 0 || v.size == 0 {
                 continue;
             }
+            if !crate::um::cpu_ask(v.address, u64::from(v.size), "vertex buffer")
+                && let Some(gpu) = crate::um::gpu_at(v.address, u64::from(v.size))
+            {
+                *view = D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: gpu,
+                    SizeInBytes: v.size,
+                    StrideInBytes: v.stride,
+                };
+                continue;
+            }
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 continue;
             };
@@ -1616,14 +1628,27 @@ impl State {
         }
         if indexed {
             let v = self.index;
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                return false;
+            let direct = if !crate::um::cpu_ask(v.address, u64::from(v.size), "index buffer") {
+                crate::um::gpu_at(v.address, u64::from(v.size))
+            } else {
+                None
             };
-            shadow.refresh(list, v.address, u64::from(v.size));
-            let view = D3D12_INDEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
-                Format: DXGI_FORMAT(v.format as i32),
+            let view = if let Some(gpu) = direct {
+                D3D12_INDEX_BUFFER_VIEW {
+                    BufferLocation: gpu,
+                    SizeInBytes: v.size,
+                    Format: DXGI_FORMAT(v.format as i32),
+                }
+            } else {
+                let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                    return false;
+                };
+                shadow.refresh(list, v.address, u64::from(v.size));
+                D3D12_INDEX_BUFFER_VIEW {
+                    BufferLocation: shadow.gpu(v.address),
+                    SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                    Format: DXGI_FORMAT(v.format as i32),
+                }
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };

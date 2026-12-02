@@ -61,6 +61,8 @@ mod port_cbv;
 #[cfg(windows)]
 pub mod port_descriptors;
 #[cfg(windows)]
+mod port_heap;
+#[cfg(windows)]
 mod port_journal;
 #[cfg(windows)]
 mod land;
@@ -110,6 +112,8 @@ pub mod timeline;
 pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
+#[cfg(windows)]
+pub mod um;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]

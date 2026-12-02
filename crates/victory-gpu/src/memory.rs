@@ -109,6 +109,63 @@ const FAULTS_ALL: usize = 2048;
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
+const STRETCH: u64 = 128 << 20;
+const STRETCHES: usize = 1 << 10;
+const STRETCH_TOP: usize = COPIES as usize - 1;
+const CELL: u64 = crate::um::CELL as u64 / PAGE;
+
+/// `VICTORY_BVH_IN_PLACE=1`: back the by-address page directory directly with
+/// Unified Memory mirrors instead of copying 64 KiB pages.
+pub(crate) fn in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_IN_PLACE").is_some_and(|v| v == "1"))
+}
+
+static LET_GO: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static LET_GO_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WHOLE: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static WHOLE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn let_go(at: usize, len: usize) {
+    if len == 0 || !PLACED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    WHOLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&(start, _)| start != at as u64);
+    LET_GO
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((at as u64, len as u64));
+    LET_GO_PENDING.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn whole(at: usize, len: usize) {
+    if len == 0 || !in_place() {
+        return;
+    }
+    WHOLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((at as u64, len as u64));
+    WHOLE_PENDING.store(true, std::sync::atomic::Ordering::Release);
+}
+
+fn within(page: u64) -> u64 {
+    let at = page * PAGE;
+    if at < STRETCH {
+        at - crate::um::CELL as u64
+    } else {
+        at % STRETCH
+    }
+}
+
+fn stretched(n: usize) -> bool {
+    n <= STRETCH_TOP && n + STRETCHES > STRETCH_TOP
+}
+
 /// What a draw or dispatch does with title memory by address.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Use {
@@ -149,6 +206,10 @@ struct Memory {
     faults: (ID3D12Resource, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`.
     copies: Vec<Arc<Shadow>>,
+    /// Unified Memory 128 MiB mirror stretches: `(slot, buffer, offset)`.
+    stretches: Vec<(usize, ID3D12Resource, u64)>,
+    stretch_made: Vec<bool>,
+    placed: usize,
     /// Places of title buffers' copies among `copies`.
     numbers: HashMap<usize, usize>,
     /// Arenas: place in `copies`, address.
@@ -171,9 +232,9 @@ struct Memory {
     open: std::collections::HashSet<usize>,
     /// Pages taken from faults.
     faulted: usize,
-    /// Per host view heap (by address): the first slot of its run, and how
-    /// many copies have their view there.
-    heaps: HashMap<usize, (u32, u32)>,
+    /// Per host view heap (by address): the first slot of its run, how
+    /// many copies have their view there, and how many UM stretches.
+    heaps: HashMap<usize, (u32, u32, usize)>,
     /// The frame the faults were last read in.
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
@@ -238,6 +299,9 @@ impl Memory {
             directory: (entries as *mut u32, directory),
             faults: (faults, data.cast::<u32>(), gpu),
             copies: Vec::new(),
+            stretches: Vec::new(),
+            stretch_made: vec![false; STRETCHES],
+            placed: 0,
             numbers: HashMap::new(),
             arenas: Vec::new(),
             pages: HashMap::new(),
@@ -318,10 +382,99 @@ impl Memory {
         Some(n)
     }
 
+    fn stretch(&mut self, k: usize) -> Option<usize> {
+        if k >= STRETCHES {
+            return None;
+        }
+        let n = STRETCH_TOP - k;
+        if self.stretch_made[k] {
+            return Some(n);
+        }
+        let start = (k as u64 * STRETCH).max(crate::um::CELL as u64);
+        let (buffer, offset) = crate::um::mirror_over(start, STRETCH)?;
+        self.stretches.push((n, buffer, offset));
+        self.stretch_made[k] = true;
+        Some(n)
+    }
+
+    fn direct(&self, page: u64) -> bool {
+        let at = page * PAGE;
+        static LOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        (page >= 0x1_0000
+            || *LOW.get_or_init(|| std::env::var_os("VICTORY_LOW_MEMORY").is_none_or(|v| v != "0")))
+            && page < u64::from(MEMORY_PAGES) - 1
+            && crate::um::covers(at, PAGE)
+            && crate::um::placeable(at, PAGE)
+            && crate::shadow::in_buffer(at, PAGE).is_none()
+            && !crate::shadow::small_buffer_in(at, PAGE, BACK)
+    }
+
+    fn put_in_place(&mut self, page: u64) -> bool {
+        if let Some(n) = self.copy_of(page) {
+            return stretched(n);
+        }
+        if !self.direct(page) {
+            return false;
+        }
+        let Some(n) = self.stretch((page * PAGE / STRETCH) as usize) else {
+            return false;
+        };
+        let first = page / CELL * CELL;
+        for other in first..first + CELL {
+            // SAFETY: `other < MEMORY_PAGES` inside the directory.
+            let empty = unsafe { self.entry(other).read() } == 0;
+            if empty && (other == page || self.direct(other)) {
+                fill(self.entry(other), n, within(other));
+                crate::um::lazy::want((other * PAGE) as usize, PAGE as usize);
+                self.placed += 1;
+            }
+        }
+        PLACED.store(true, std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    fn put_whole(&mut self, at: u64, len: u64) -> bool {
+        let end = (at + len).div_ceil(PAGE).min(u64::from(MEMORY_PAGES) - 1);
+        let mut placed = 0;
+        for page in at / PAGE..end {
+            // SAFETY: inside the directory.
+            if unsafe { self.entry(page).read() } != 0 || !self.direct(page) {
+                continue;
+            }
+            let Some(n) = self.stretch((page * PAGE / STRETCH) as usize) else {
+                return false;
+            };
+            fill(self.entry(page), n, within(page));
+            placed += 1;
+        }
+        if placed != 0 {
+            crate::um::lazy::want(at as usize, len as usize);
+            self.placed += placed;
+            PLACED.store(true, std::sync::atomic::Ordering::Release);
+        }
+        true
+    }
+
+    fn let_go_ranges(&mut self, ranges: Vec<(u64, u64)>) {
+        for (at, len) in ranges {
+            let end = (at + len).div_ceil(PAGE).min(u64::from(MEMORY_PAGES) - 1);
+            for page in at / PAGE..end {
+                if self.copy_of(page).is_some_and(stretched) {
+                    // SAFETY: inside the directory.
+                    unsafe { self.entry(page).write_volatile(0) };
+                    self.placed = self.placed.saturating_sub(1);
+                }
+            }
+        }
+    }
+
     /// Gives `page` a place, if it has none and the memory is the title's;
     /// whether it has one then.
     fn map(&mut self, page: u64) -> bool {
         if self.copy_of(page).is_some() {
+            return true;
+        }
+        if in_place() && self.put_in_place(page) {
             return true;
         }
         if !self.possible(page) {
@@ -359,6 +512,17 @@ impl Memory {
         }
         // Small title buffers in it: what the builder stores in them comes
         // back, so title memory itself.
+        if crate::um::placeable(start, PAGE)
+            && crate::shadow::small_buffer_in(start, PAGE, BACK)
+            && let Some(shadow) = crate::shadow::find(start, PAGE).filter(|s| s.in_place())
+        {
+            let within = start - shadow.span().0;
+            let Some(n) = self.number(shadow) else {
+                return false;
+            };
+            fill(self.entry(page), n, within);
+            return true;
+        }
         if self.windows < WINDOWS && crate::shadow::small_buffer_in(start, PAGE, BACK) {
             if let Some(shadow) = crate::shadow::by_address(start, PAGE)
                 && let Some(n) = self.number(shadow)
@@ -955,6 +1119,23 @@ pub(crate) fn ready(
         *guard = Memory::new();
     }
     let m = guard.as_mut()?;
+    if LET_GO_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        let ranges = std::mem::take(&mut *LET_GO.lock().unwrap_or_else(|e| e.into_inner()));
+        m.let_go_ranges(ranges);
+    }
+    if WHOLE_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        let pending = std::mem::take(&mut *WHOLE.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut retry = Vec::new();
+        for (at, len) in pending {
+            if !m.put_whole(at, len) {
+                retry.push((at, len));
+            }
+        }
+        if !retry.is_empty() {
+            WHOLE.lock().unwrap_or_else(|e| e.into_inner()).extend(retry);
+            WHOLE_PENDING.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
     let frame = crate::frame::current();
     if m.frame != frame {
         m.frame = frame;
@@ -1076,7 +1257,7 @@ pub(crate) fn ready(
         *sum += n;
     }
     let key = std::ptr::from_ref(heap) as usize;
-    let (base, made) = match m.heaps.get(&key) {
+    let (base, made, made_stretches) = match m.heaps.get(&key) {
         Some(&run) => run,
         None => {
             // Held for the heap's life: not given back with a list's slots.
@@ -1085,14 +1266,17 @@ pub(crate) fn ready(
             for n in 0..=COPIES {
                 heap.null_raw_uav_at(base + n);
             }
-            (base, 0)
+            (base, 0, 0)
         }
     };
     for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
         let (_, len) = shadow.span();
         heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
     }
-    m.heaps.insert(key, (base, m.copies.len() as u32));
+    for (n, buffer, offset) in m.stretches.iter().skip(made_stretches) {
+        heap.raw_uav_at(base + 1 + *n as u32, buffer, *offset, STRETCH);
+    }
+    m.heaps.insert(key, (base, m.copies.len() as u32, m.stretches.len()));
     // Every copy by every list that has come to by-address memory, whoever
     // numbered it: an arena another list made while this one was being
     // recorded was brought up to date by that list's submission alone, which

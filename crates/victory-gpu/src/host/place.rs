@@ -226,6 +226,11 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
+    if crate::um::placeable(src as u64, len as u64)
+        && let Some(placed) = crate::shadow::find(src as u64, len as u64).filter(|s| s.in_place())
+    {
+        return Some(placed);
+    }
     crate::shadow::peek(src as u64, len as u64)
         .filter(|s| owned(s.written(), s.in_place(), s.stores_kept(), crate::memory::size_copies()))
 }
@@ -273,7 +278,10 @@ impl HostList {
         let Some(host) = host() else {
             return false;
         };
-        let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place()) else {
+        let placed = crate::um::placeable(dst as u64, len as u64)
+            .then(|| crate::shadow::find(dst as u64, len as u64).filter(|s| s.in_place()))
+            .flatten();
+        let Some(to) = placed.or_else(|| crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place())) else {
             return false;
         };
         let own = shaders_own(src, len);

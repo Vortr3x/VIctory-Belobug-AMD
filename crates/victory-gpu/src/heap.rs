@@ -43,26 +43,26 @@ unsafe impl GlobalAlloc for Heap {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        unsafe { if choice() == MIMALLOC { mimalloc::MiMalloc.alloc(layout) } else { System.alloc(layout) } }
+        unsafe { if choice() == MIMALLOC { crate::port_heap::PortHeap.alloc(layout) } else { System.alloc(layout) } }
     }
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        unsafe { if choice() == MIMALLOC { mimalloc::MiMalloc.alloc_zeroed(layout) } else { System.alloc_zeroed(layout) } }
+        unsafe { if choice() == MIMALLOC { crate::port_heap::PortHeap.alloc_zeroed(layout) } else { System.alloc_zeroed(layout) } }
     }
 
     #[inline]
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
         // SAFETY: the caller's contract, passed on; `at` came from the same
         // allocator, as the choice does not change.
-        unsafe { if choice() == MIMALLOC { mimalloc::MiMalloc.dealloc(at, layout) } else { System.dealloc(at, layout) } }
+        unsafe { if choice() == MIMALLOC { crate::port_heap::PortHeap.dealloc(at, layout) } else { System.dealloc(at, layout) } }
     }
 
     #[inline]
     unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        unsafe { if choice() == MIMALLOC { mimalloc::MiMalloc.realloc(at, layout, size) } else { System.realloc(at, layout, size) } }
+        unsafe { if choice() == MIMALLOC { crate::port_heap::PortHeap.realloc(at, layout, size) } else { System.realloc(at, layout, size) } }
     }
 }
 

@@ -690,6 +690,9 @@ fn spread_each<T: Send>(n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    if crate::um::blind(first * PAGE, last * PAGE) {
+        return None;
+    }
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
         let mut count = (last - first) * PAGE / KERNEL_PAGE;
@@ -2423,6 +2426,107 @@ pub(crate) fn opened_for_writing(at: usize) {
 /// With renderer port #6 the lock is taken shared and the claims of the block
 /// and of its page's other views are waited for, in order: the block's state
 /// is changed by nobody else meanwhile, and other faults go on beside this.
+fn open_touched(at: usize, make: bool) -> (usize, std::time::Duration, bool) {
+    let block = at / BLOCK;
+    let began = std::time::Instant::now();
+    if !port_guard() {
+        let g = guards();
+        let waited = began.elapsed();
+        let made = make && crate::um::lazy::materialize(at);
+        let opened = if watch_fast() || lean::on() {
+            lean::open_one(&g, at)
+        } else {
+            open(&g, at, at + 1)
+        };
+        if opened != 0 {
+            g.opened(block);
+        }
+        return (opened, waited, made);
+    }
+    let g = guards_shared();
+    let waited = began.elapsed();
+    port6_count(P6_FAULT_WAIT_NS, waited.as_nanos() as u64);
+    let mut views: Vec<usize> = vec![block];
+    let mut made = false;
+    loop {
+        let _claims = Claims::wait_for(&views);
+        if make && !made {
+            made = crate::um::lazy::materialize(at);
+        }
+        if !g.protected.contains(block) {
+            return (0, waited, made);
+        }
+        let given = if g.aliased.contains(block) {
+            let mut now: Vec<usize> = crate::inplace::pages_of(block * BLOCK)
+                .into_iter()
+                .map(|p| p / BLOCK)
+                .collect();
+            now.push(block);
+            now.sort_unstable();
+            now.dedup();
+            if now.iter().any(|b| views.binary_search(b).is_err()) {
+                views = now;
+                continue;
+            }
+            Some(now)
+        } else {
+            None
+        };
+        let opened = open_given(&g, at, at + 1, given.as_deref());
+        if opened != 0 {
+            g.opened(block);
+            port6_count(P6_FAULTS, 1);
+        }
+        return (opened, waited, made);
+    }
+}
+
+fn touched(at: usize, rip: usize) -> bool {
+    let touch = |at: usize| {
+        let (opened, _, made) = open_touched(at, true);
+        if opened != 0 {
+            crate::port_descriptors::faulted(at, rip);
+        }
+        made
+    };
+    if !touch(at) {
+        return false;
+    }
+    crate::um::lazy::touched(rip);
+    let page = at / BLOCK * BLOCK;
+    let run = crate::um::lazy::contiguous(page, 16 * BLOCK);
+    let mut ahead = 0;
+    for next in (page + BLOCK..page + run).step_by(BLOCK) {
+        if crate::um::lazy::pending(next) && !crate::um::residency::watched(next) && touch(next) {
+            ahead += 1;
+        }
+    }
+    crate::um::lazy::touched_ahead(ahead);
+    true
+}
+
+pub(crate) fn retire(at: usize) -> bool {
+    const K64: usize = 64 << 10;
+    let (first, last) = (at / BLOCK, (at + K64).div_ceil(BLOCK));
+    let g = guards_shared();
+    if PROTECTED.any(first, last) || (first..last).any(|b| g.left_alone(b)) {
+        return false;
+    }
+    crate::um::lazy::retire(at)
+}
+
+pub(crate) fn written_through(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let last = at.saturating_add(len).div_ceil(BLOCK);
+    if PROTECTED.any(at / BLOCK, last) {
+        let g = guards_timed();
+        open(&g, at, at.saturating_add(len));
+    }
+    crate::descriptor::host::remapped(at, len);
+}
+
 fn open_faulted(at: usize) -> (usize, std::time::Duration) {
     let block = at / BLOCK;
     let began = std::time::Instant::now();
@@ -3743,6 +3847,9 @@ fn is_view(start: usize, end: usize) -> bool {
     let holes = *HOLES.get_or_init(|| std::env::var_os("VICTORY_GUARD_HOLES").is_none_or(|v| v != "0"));
     let mut at = start;
     loop {
+        if crate::um::holds(at, 1) {
+            return true;
+        }
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
@@ -3860,6 +3967,10 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     if g.left_alone(block) || OPENING.any(block, block + 1) {
         PROTECTED.clear(block);
         return false;
+    }
+    if crate::um::lazy::pending(block * BLOCK) {
+        g.protected.insert(block);
+        return true;
     }
     let mut old = 0;
     #[cfg(feature = "diagnostics")]
@@ -4181,6 +4292,10 @@ fn unguard_one(g: &Guards, block: usize) {
     g.protected.remove(block);
     g.clean.remove(block);
     PUBLISHED.clear(block);
+    if crate::um::lazy::pending(block * BLOCK) {
+        PROTECTED.clear(block);
+        return;
+    }
     let mut old = 0;
     // SAFETY: a block we made read-only.
     unsafe {
@@ -4215,6 +4330,10 @@ fn unguard(g: &Guards, blocks: &[usize]) {
         PUBLISHED.clear(block);
     }
     let unprotect_one = |block: usize| {
+        if crate::um::lazy::pending(block * BLOCK) {
+            PROTECTED.clear(block);
+            return;
+        }
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe {
@@ -4274,8 +4393,19 @@ fn unguard(g: &Guards, blocks: &[usize]) {
 pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
-    if !light() || PROTECTED.any(at / BLOCK, last) || unsettled(at / BLOCK, last) {
+    let mut has_pending = false;
+    if crate::um::lazy::touches(at, len) {
+        crate::um::lazy::each_pending(at, len, |_| has_pending = true);
+    }
+    if !light() || has_pending || PROTECTED.any(at / BLOCK, last) || unsettled(at / BLOCK, last) {
         let g = guards_timed();
+        if has_pending {
+            let mut made = 0;
+            crate::um::lazy::each_pending(at, len, |page| {
+                made += u64::from(crate::um::lazy::materialize(page));
+            });
+            crate::um::lazy::for_kernel(made);
+        }
         let opened = open(&g, at, at.saturating_add(len));
         #[cfg(feature = "diagnostics")]
         {
@@ -4304,8 +4434,19 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         KERNEL_WRITES.lock().unwrap_or_else(|e| e.into_inner()).push((first, last));
         KERNEL_WRITES_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
-    if !light() || PROTECTED.any(first, last) || unsettled(first, last) || (len != 0 && ABSENT.any(first, last)) {
+    let mut has_pending = false;
+    if crate::um::lazy::touches(at, len) {
+        crate::um::lazy::each_pending(at, len, |_| has_pending = true);
+    }
+    if !light() || has_pending || PROTECTED.any(first, last) || unsettled(first, last) || (len != 0 && ABSENT.any(first, last)) {
         let g = guards_timed();
+        if has_pending {
+            let mut made = 0;
+            crate::um::lazy::each_pending(at, len, |page| {
+                made += u64::from(crate::um::lazy::materialize(page));
+            });
+            crate::um::lazy::for_kernel(made);
+        }
         open(&g, at, at.saturating_add(len));
         if len != 0 {
             // Nothing known of them stands while they are left alone.
@@ -4581,8 +4722,11 @@ static MET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// ("reserved, never committed", or read-only for the moment between our
 /// forgetting a guarded block and its unmapping). It waits here instead.
 /// Memory that is not there with no change under way is not waited for.
-fn came_back(at: usize, write: bool) -> bool {
+fn came_back(at: usize, write: bool, rip: usize) -> bool {
     let there = || {
+        if crate::um::lazy::pending(at) && touched(at, rip) {
+            return true;
+        }
         if !write {
             return readable_view(at);
         }
@@ -4608,7 +4752,7 @@ fn readable_view(at: usize) -> bool {
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0
         && info.State == MEM_COMMIT
-        && (info.Type == MEM_MAPPED || VIEWS.any(at / BLOCK, at / BLOCK + 1))
+        && (info.Type == MEM_MAPPED || VIEWS.any(at / BLOCK, at / BLOCK + 1) || crate::um::holds(at, 1))
         && matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE)
 }
 
@@ -4853,6 +4997,13 @@ pub(crate) fn install() {
         let r = unsafe { &*(*info).ExceptionRecord };
         const READ: usize = 0;
         const WRITE: usize = 1;
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && crate::um::lazy::pending(r.ExceptionInformation[1])
+            && touched(r.ExceptionInformation[1], r.ExceptionAddress as usize)
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // A fault of our own copies (`crate::safecopy`): whatever it is, if
         // it is not a block we guard, the copy fails and goes on from there.
         let ours = crate::safecopy::failing_exit(r.ExceptionAddress as usize);
@@ -4879,7 +5030,7 @@ pub(crate) fn install() {
                 None if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
                     && r.NumberParameters >= 2
                     && r.ExceptionInformation[0] == READ
-                    && came_back(r.ExceptionInformation[1], false) =>
+                    && came_back(r.ExceptionInformation[1], false, r.ExceptionAddress as usize) =>
                 {
                     EXCEPTION_CONTINUE_EXECUTION
                 }
@@ -5015,7 +5166,7 @@ pub(crate) fn install() {
         }
         match ours {
             Some(exit) => fail(exit),
-            None if came_back(at, true) => EXCEPTION_CONTINUE_EXECUTION,
+            None if came_back(at, true, r.ExceptionAddress as usize) => EXCEPTION_CONTINUE_EXECUTION,
             None => EXCEPTION_CONTINUE_SEARCH,
         }
     }

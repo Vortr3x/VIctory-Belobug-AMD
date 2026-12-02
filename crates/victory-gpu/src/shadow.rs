@@ -3629,7 +3629,16 @@ impl Shadow {
 
     /// Bytes from a title address to the buffer's end.
     pub(crate) fn left(&self, address: u64) -> u64 {
-        (self.start + self.len).saturating_sub(address)
+        let left = (self.start + self.len).saturating_sub(address);
+        if self.place.is_none() || !self.window {
+            return left;
+        }
+        let end = crate::um::reach(address).min(crate::um::piece_end(self.start));
+        if end > address {
+            left.max((end - address).min(1 << 30))
+        } else {
+            left
+        }
     }
 
     /// Whether the memory behind the copy turned out not to be write-watched:
@@ -5992,7 +6001,18 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(address, len, false)
+    let found = lookup(address, len, false);
+    if let Some(shadow) = &found
+        && shadow.place.is_some()
+    {
+        if len <= 1 && shadow.window {
+            crate::um::lazy::want_onward(address as usize);
+        } else {
+            let len = if len <= 1 { shadow.left(address) } else { len };
+            crate::um::lazy::want(address as usize, len as usize);
+        }
+    }
+    found
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -6073,9 +6093,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
         let big = cards() && (size >= card_limits().0 || card_all());
-        // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
-        // title's 32-bit graphics heap in place, big or not.
-        if let Some(placed) = crate::port::place_for(key.0, len, false) {
+        // Unified Memory (`crate::um`, patched Mesa RADV): the buffer is the
+        // title's own memory in place; else Renderer port 1 (`crate::port`).
+        if let Some(placed) = crate::um::place_for(key.0, len, false)
+            .or_else(|| crate::port::place_for(key.0, len, false))
+        {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
@@ -6447,9 +6469,12 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
-    // In place, if asked for and the window's memory can be opened: the
-    // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
+    // In place (Unified Memory, renderer port, or host heap): the window is
+    // the title's own memory, with nothing to copy.
+    if let Some(placed) = crate::um::place_for(start, len, true)
+        .or_else(|| crate::port::place_for(start, len, true))
+        .or_else(|| crate::inplace::place_for(start, len, true))
+    {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
@@ -6540,6 +6565,44 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     note(&shadow);
     map.insert((start, len), shadow.clone());
+    Some(shadow)
+}
+
+/// Phased sub-buffers placed at 64 KiB offsets into a Unified Memory heap so
+/// off-element buffer views stay zero-copy without allocating exact copies.
+static PHASES: Mutex<BTreeMap<(u64, u64, u64, usize), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn phase(parent: &Arc<Shadow>, element: u64, offset: u64) -> Option<Arc<Shadow>> {
+    use windows::core::Interface;
+    const STEP: u64 = 64 << 10;
+    let (heap, bias) = parent.place.as_ref()?;
+    if element == 0 {
+        return None;
+    }
+    let steps =
+        (1..element).find(|k| k * STEP <= *bias && (offset - k * STEP).is_multiple_of(element))?;
+    let key = (parent.start, parent.len, steps, heap.as_raw() as usize);
+    let mut phases = PHASES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(shadow) = phases.get(&key) {
+        return Some(shadow.clone());
+    }
+    let buffer = crate::um::phase_buffer(heap, steps)?;
+    if phases.len() >= 8192 {
+        phases.retain(|_, shadow| Arc::strong_count(shadow) > 1);
+    }
+    let placed = crate::inplace::Placed {
+        buffer,
+        heap: heap.clone(),
+        gpu: parent.gpu,
+        bias: *bias - steps * STEP,
+    };
+    let shadow = Arc::new(Shadow::placed(
+        placed,
+        parent.start,
+        parent.len,
+        parent.window,
+    ));
+    phases.insert(key, shadow.clone());
     Some(shadow)
 }
 
