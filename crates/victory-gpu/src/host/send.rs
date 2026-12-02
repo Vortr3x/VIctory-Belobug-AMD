@@ -302,7 +302,8 @@ fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize
     (pieces, tasks)
 }
 
-/// Takes what `dirty` sends up out of the CPU sides.
+/// Takes what `dirty` sends up out of the CPU sides (or safely from title
+/// memory via `copy_mapped` for zero-staging `CardCpu::Direct` VRAM windows).
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
@@ -332,10 +333,16 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let memory = memory(host, at)?;
     let total_runs: usize = copies.iter().map(|c| c.runs.len()).sum();
     let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_runs);
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    let mut direct_moves: Vec<(usize, usize, usize)> = Vec::new();
+    let mut work: Vec<(usize, &[(usize, usize)], usize, bool)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
-        let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        let direct = shadow.card_direct();
+        let from = if direct { shadow.span().0 as usize } else { shadow.card_data() as usize };
+        if direct {
+            direct_moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        } else {
+            moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        }
         if copy.pairs.1 == 0 {
             continue;
         }
@@ -344,24 +351,38 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
             let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
             if words > 0 {
-                work.push((from, ranges, to));
+                work.push((from, ranges, to, direct));
                 to += words * 8;
             }
         }
     }
     let run_scatter = |i: usize| {
-        let (from, ranges, to) = work[i];
+        let (from, ranges, to, direct) = work[i];
         let mut to = to as *mut [u32; 2];
+        let mut scratch = [0u8; SHORT];
         for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
+            if direct {
+                let len = b - a;
+                crate::host::copy_mapped(scratch.as_mut_ptr(), (from + a) as *const u8, len, false);
+                for (k, chunk) in scratch[..len].chunks_exact(4).enumerate() {
+                    let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    // SAFETY: inside `memory`, room reserved above.
+                    unsafe {
+                        to.write([(a + k * 4) as u32, word]);
+                        to = to.add(1);
+                    }
+                }
+            } else {
+                for offset in (a..b).step_by(4) {
+                    // SAFETY: inside the copy's mapping (its CPU side, which
+                    // the thread that asked, and waits, alone writes in these
+                    // ranges) and inside the memory, which has room for every
+                    // pair, a piece of work's behind the last one's.
+                    unsafe {
+                        let word = ((from + offset) as *const u32).read_unaligned();
+                        to.write([offset as u32, word]);
+                        to = to.add(1);
+                    }
                 }
             }
         }
@@ -410,8 +431,35 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             stream_fence();
         }
     }
+    if !direct_moves.is_empty() {
+        const CHUNK: usize = 64 << 10;
+        let direct_bytes: usize = direct_moves.iter().map(|m| m.2).sum();
+        if direct_bytes >= CHUNK || direct_moves.len() >= 16 {
+            let mut parts: Vec<(usize, usize, usize)> = Vec::with_capacity(direct_moves.len() + direct_bytes / CHUNK);
+            for (src, dst, len) in &direct_moves {
+                let mut off = 0;
+                while off < *len {
+                    let n = (*len - off).min(CHUNK);
+                    parts.push((src + off, dst + off, n));
+                    off += n;
+                }
+            }
+            if parts.len() > 1 {
+                crate::land::each_under(parts.len(), &|i| {
+                    let (src, dst, len) = parts[i];
+                    crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                });
+            } else if let Some(&(src, dst, len)) = parts.first() {
+                crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+            }
+        } else {
+            for &(src, dst, len) in &direct_moves {
+                crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+            }
+        }
+    }
     STATS[0].fetch_add(total_run_bytes, Ordering::Relaxed);
-    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    STATS[1].fetch_add((moves.len() + direct_moves.len()) as u64, Ordering::Relaxed);
     STATS[2].fetch_add(total_pair_words, Ordering::Relaxed);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies, used: at })

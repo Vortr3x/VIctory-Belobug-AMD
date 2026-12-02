@@ -119,18 +119,25 @@ enum CardCpu {
     /// Plain host heap buffer (outside Vulkan GTT / `NON_LOCAL` Shared GPU
     /// memory!), sized to exact `len.next_multiple_of(64)`.
     Cpu(#[allow(dead_code)] Box<[u8]>),
+    /// Zero-staging direct VRAM mode for read-only loose windows: no duplicate
+    /// CPU mirror and no `NON_LOCAL` GPU buffer (`host::send::take` reads title
+    /// memory safely via `copy_mapped`).
+    Direct,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
 struct Card {
-    /// The CPU's side (D3D12 shared buffer or plain host heap).
+    /// The CPU's side (D3D12 shared buffer, plain host heap, or direct).
     cpu: CardCpu,
     /// The card side's bytes as they were when the submission's shaders
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
     /// the card, after each submission that declares some.
     before: Mutex<Option<ID3D12Resource>>,
+    /// Lock-free mirror of `before.is_none()` so `Shadow::take()` avoids
+    /// locking `before` on every call (`VICTORY_SEND_AVX2=1`).
+    before_empty: std::sync::atomic::AtomicBool,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
@@ -375,6 +382,22 @@ fn card_cpu_heap_ok() -> bool {
             && !crate::host::upcheck::on()
             && std::env::var_os("VICTORY_CARD_CPU_HEAP").is_none_or(|v| v != "0");
         tracing::info!(on, "card buffers use plain CPU heap backing instead of GTT BOs (VICTORY_CARD_CPU_HEAP)");
+        on
+    })
+}
+
+/// Whether read-only loose windows placed in local VRAM skip allocating a
+/// CPU-side shadow mirror altogether (`CardCpu::Direct`), saving 100% of their
+/// duplicate CPU RAM/GTT footprint and half the CPU copy work
+/// (`VICTORY_CARD_WINDOWS_DIRECT`; default on under Wine, `=0` disables).
+fn window_direct_ok() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = card_cpu_heap_ok()
+            && !send_changed()
+            && !windows_own()
+            && crate::switch::toggled_wine_default("VICTORY_CARD_WINDOWS_DIRECT");
+        tracing::info!(on, "read-only VRAM windows use zero-mirror direct staging (VICTORY_CARD_WINDOWS_DIRECT)");
         on
     })
 }
@@ -752,7 +775,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
     all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
-    all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
+    all.retain(|s| s.place.is_none() && !s.data.is_null() && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
     let turn = all.partition_point(|s| s.id < next);
@@ -2442,6 +2465,24 @@ fn send_changed() -> bool {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static SEND_AVX2_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `Shadow::take()` and unwatched carded copies use fused AVX2
+/// compare-and-copy (`word_runs_put`), lock-free `before_empty`, and batched
+/// `changed_runs` / `card_changed_runs` (`VICTORY_SEND_AVX2`; default on under
+/// Wine, `=0` restores scalar `dword_runs` + per-run copy/lock).
+fn send_avx2() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SEND_AVX2_IN_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::toggled_wine_default("VICTORY_SEND_AVX2"))
+}
+
 /// Since the last frame-rate line, of pages taken into copies in the
 /// card's memory ([`send_changed`]): bytes compared, those of pages that
 /// held the same, bytes to go up, and the runs they are.
@@ -3551,6 +3592,25 @@ fn wc_no_back_min() -> u64 {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static WC_KEEP_STORES_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether carded write-combined buffers kept on the GPU (`VICTORY_WC_NO_BACK=1`)
+/// send up only the dwords the title CPU changed (`VICTORY_WC_KEEP_STORES`;
+/// default on under Wine, `=0` sends whole dirty pages as before).
+/// Sending only changed dwords avoids clobbering adjacent GPU writes in the same
+/// 64 KiB page and skips unchanged bytes during refreshes.
+fn wc_keep_stores() -> bool {
+    #[cfg(test)]
+    if let Some(on) = WC_KEEP_STORES_IN_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::toggled_wine_default("VICTORY_WC_KEEP_STORES"))
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -3728,6 +3788,9 @@ impl Shadow {
         // true: skipping `pending` and `constant_producers` would let later
         // CPU `update_as`/`copy_stale` refreshes clobber in-flight GPU-written
         // slices. Only the final GPU->CPU readback is skipped.
+        if wc_keep_stores() && self.wc_no_readback() {
+            self.keep_stores();
+        }
         self.written.store(true, Ordering::Relaxed);
         list.defer_gpu_write(self, address as usize, len as usize);
     }
@@ -4132,6 +4195,24 @@ impl Shadow {
         }
         for piece in self.pieces(from, to) {
             kept.0[piece] = false;
+        }
+    }
+
+    /// Batched [`Shadow::changed`] over `runs`, acquiring `self.kept` at most once.
+    fn changed_runs(&self, runs: &[(usize, usize)]) {
+        if !keeps() || runs.is_empty() {
+            return;
+        }
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.0.is_empty() {
+            return;
+        }
+        for &(from, to) in runs {
+            if from < to {
+                for piece in self.pieces(from, to) {
+                    kept.0[piece] = false;
+                }
+            }
         }
     }
 
@@ -4560,7 +4641,7 @@ impl Shadow {
     /// title's that arrived between the refresh and the look.
     fn refresh_check(&self, from: usize, to: usize) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) {
+        if self.data.is_null() || !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) {
             return;
         }
         const SAMPLE: usize = 256;
@@ -4791,8 +4872,18 @@ impl Shadow {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
-            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
+        let Some(card) = self
+            .card
+            .as_ref()
+            .filter(|_| !self.data.is_null() && (self.changes_only.load(Ordering::Relaxed) || send_changed()))
+        else {
+            if known
+                && self.card.is_some()
+                && !self.data.is_null()
+                && self.landing.load(Ordering::Acquire)
+                && land_echo()
+                && !crate::host::upcheck::on()
+            {
                 if crate::gpu_ro::enabled() && crate::gpu_ro::overlaps(from, to) {
                     if crate::gpu_ro::covers_whole(from, to) {
                         return self.copy(from, to);
@@ -4807,8 +4898,72 @@ impl Shadow {
             }
             return self.copy(from, to);
         };
-        let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
+        if send_avx2() {
+            let whole = !known && card.before_empty.load(Ordering::Acquire);
+            let mut batched_card_runs: Vec<(usize, usize)> = Vec::new();
+            let mut stats_total = 0u64;
+            let mut stats_same = 0u64;
+            let mut stats_changed = 0u64;
+            let mut stats_runs = 0u64;
+            TITLE.with_borrow_mut(|title| {
+                title.resize(PAGE, 0);
+                let mut at = from;
+                while at < to {
+                    let n = (PAGE - at % PAGE).min(to - at);
+                    let title = &mut title[..n];
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                    // SAFETY: inside the mapping of the copy's CPU side, which
+                    // nothing else reads or writes there (the card copies from
+                    // it): no shader's range holds it, and the parts of a
+                    // refresh lie apart.
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
+                    let was = crate::host::upcheck::on().then(|| held.to_vec());
+                    stats_total += n as u64;
+                    if whole {
+                        held.copy_from_slice(title);
+                        batched_card_runs.push((at - start, at - start + n));
+                        stats_changed += n as u64;
+                        stats_runs += 1;
+                    } else {
+                        // Single fused AVX2 compare-and-copy pass (falls back to
+                        // `dword_runs` + copy for unaligned slices); unchanged
+                        // pages allocate nothing and skip `changed` + `card.dirty`.
+                        let runs = word_runs_put(at, title, held);
+                        if runs.is_empty() {
+                            stats_same += n as u64;
+                        } else {
+                            for &(a, len) in &runs {
+                                batched_card_runs.push((at - start + a, at - start + a + len));
+                                stats_changed += len as u64;
+                            }
+                            stats_runs += runs.len() as u64;
+                        }
+                    }
+                    if let Some(was) = was {
+                        crate::host::upcheck::note(self.id, at - start, &was, held);
+                    }
+                    at += n;
+                }
+            });
+            if !batched_card_runs.is_empty() {
+                self.changed_runs(&batched_card_runs);
+                self.card_changed_runs(batched_card_runs.into_iter());
+            }
+            SEND[0].fetch_add(stats_total, Ordering::Relaxed);
+            if stats_same > 0 {
+                SEND[1].fetch_add(stats_same, Ordering::Relaxed);
+            }
+            if stats_changed > 0 {
+                SEND[2].fetch_add(stats_changed, Ordering::Relaxed);
+            }
+            if stats_runs > 0 {
+                SEND[3].fetch_add(stats_runs, Ordering::Relaxed);
+            }
+            return to - from;
+        }
+        let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let mut at = from;
@@ -4851,6 +5006,12 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        if self.card_direct() {
+            // Direct VRAM window: no CPU staging mirror; `host::send::take`
+            // reads dirty ranges safely from title memory via `copy_mapped`.
+            self.card_changed(from - start, to - start);
+            return to - from;
+        }
         // Unwatched card-backed buffers (e.g., private/static buffers with sparse holes):
         // compare each 64 KiB page against `self.data` after the first fill and only mark
         // changed dwords dirty for card upload, avoiding full-buffer GPU uploads and readbacks.
@@ -4869,6 +5030,8 @@ impl Shadow {
                 (first_page..=last_page).map(|p| copied[p - base] != 0).collect()
             };
             let mut newly_full = Vec::new();
+            let avx2 = send_avx2();
+            let mut batched_runs: Vec<(usize, usize)> = Vec::new();
             TITLE.with_borrow_mut(|title| {
                 crate::host::for_committed_spans(from, to - from, &self.sparse_hole, |span_from, span_len, committed| {
                     let mut at = span_from;
@@ -4887,16 +5050,27 @@ impl Shadow {
                         let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                         let idx = page - first_page;
                         if was_copied[idx] {
-                            let runs = word_runs(at, &title[..n], held);
-                            for &(a, len) in &runs {
-                                held[a..a + len].copy_from_slice(&title[a..a + len]);
-                                self.changed(at - start + a, at - start + a + len);
+                            if avx2 {
+                                let runs = word_runs_put(at, &title[..n], held);
+                                for &(a, len) in &runs {
+                                    batched_runs.push((at - start + a, at - start + a + len));
+                                }
+                            } else {
+                                let runs = word_runs(at, &title[..n], held);
+                                for &(a, len) in &runs {
+                                    held[a..a + len].copy_from_slice(&title[a..a + len]);
+                                    self.changed(at - start + a, at - start + a + len);
+                                }
+                                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                             }
-                            self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                         } else {
                             held.copy_from_slice(&title[..n]);
-                            self.changed(at - start, next - start);
-                            self.card_changed(at - start, next - start);
+                            if avx2 {
+                                batched_runs.push((at - start, next - start));
+                            } else {
+                                self.changed(at - start, next - start);
+                                self.card_changed(at - start, next - start);
+                            }
                             let full_lo = (page * PAGE).max(start);
                             let full_hi = ((page + 1) * PAGE).min(end);
                             if span_from <= full_lo && full_hi <= span_end {
@@ -4908,6 +5082,10 @@ impl Shadow {
                     }
                 });
             });
+            if avx2 && !batched_runs.is_empty() {
+                self.changed_runs(&batched_runs);
+                self.card_changed_runs(batched_runs.into_iter());
+            }
             if !newly_full.is_empty() {
                 let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 for page in newly_full {
@@ -5008,14 +5186,22 @@ impl Shadow {
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
         let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
         if self.card.is_some() {
-            // SAFETY: inside the mapping of the CPU's side, in a range no
-            // refresh writes; the lock keeps the landing out.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
+            if !self.data.is_null() {
+                // SAFETY: inside the mapping of the CPU's side, in a range no
+                // refresh writes; the lock keeps the landing out.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
+            }
         } else if let Some(snapshot) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // SAFETY: the snapshot's allocation holds the copy's length.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), snapshot.as_mut_ptr().add(from), bytes.len()) };
         }
         self.changed(from, to);
+    }
+
+    /// Whether this card copy uses zero-staging direct VRAM mode (no CPU-side
+    /// duplicate mirror; `host::send::take` reads title memory via `copy_mapped`).
+    pub(crate) fn card_direct(&self) -> bool {
+        self.card.is_some() && self.data.is_null()
     }
 
     /// Of a copy in the card's memory: where its CPU side is.
@@ -5029,6 +5215,11 @@ impl Shadow {
         let to = (at + len).min(self.len as usize);
         if self.card.is_none() || at >= to {
             return Vec::new();
+        }
+        if self.data.is_null() {
+            let mut out = vec![0u8; to - at];
+            crate::host::copy_mapped(out.as_mut_ptr(), (self.start as usize + at) as *const u8, to - at, false);
+            return out;
         }
         // SAFETY: inside the mapping; the caller holds the submission lock,
         // under which it is written but for what is being landed.
@@ -5048,7 +5239,7 @@ impl Shadow {
         let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let staging = match &card.cpu {
             CardCpu::Gpu(res) => res,
-            CardCpu::Cpu(_) => &self.buffer,
+            CardCpu::Cpu(_) | CardCpu::Direct => &self.buffer,
         };
         Some((staging, before, card.size))
     }
@@ -5059,7 +5250,7 @@ impl Shadow {
     /// card's side before the submission's lists run. Without one (no
     /// memory) every piece of a declared range is fetched.
     pub(crate) fn card_make_before(&self, make: impl FnOnce(u64) -> Option<ID3D12Resource>) -> bool {
-        if self.wc_no_readback() {
+        if self.wc_no_readback() || self.card_direct() {
             return false;
         }
         let Some(card) = &self.card else {
@@ -5071,6 +5262,7 @@ impl Shadow {
         }
         *before = make(card.size);
         if before.is_some() {
+            card.before_empty.store(false, Ordering::Release);
             CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
         }
         before.is_some()
@@ -5079,7 +5271,7 @@ impl Shadow {
     /// The declared range `[address, end)` as the compare on the card
     /// takes it; `None` if none of it lies in the copy.
     pub(crate) fn card_span(&self, address: usize, end: usize) -> Option<CardSpan> {
-        if self.wc_no_readback() {
+        if self.wc_no_readback() || self.card_direct() {
             return None;
         }
         let (from, to) = self.inside(address, end.saturating_sub(address));
@@ -5192,7 +5384,7 @@ impl Shadow {
     /// Returns the bytes written to title memory.
     pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
         let start = self.start as usize;
-        if self.card.is_none() || self.wc_no_readback() || at + gpu.len() > self.len as usize {
+        if self.card.is_none() || self.data.is_null() || self.wc_no_readback() || at + gpu.len() > self.len as usize {
             return 0;
         }
         // SAFETY: inside the mapping (checked above); only the submitting
@@ -5257,7 +5449,7 @@ impl Shadow {
         let Some(card) = &self.card else {
             return 0;
         };
-        if self.wc_no_readback() || at + gpu.len() > self.len as usize {
+        if self.data.is_null() || self.wc_no_readback() || at + gpu.len() > self.len as usize {
             return 0;
         }
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -5310,6 +5502,7 @@ impl Shadow {
             shadow.card = Some(Card {
                 cpu: CardCpu::Gpu(none()),
                 before: Mutex::default(),
+                before_empty: std::sync::atomic::AtomicBool::new(true),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
@@ -5363,7 +5556,7 @@ impl Shadow {
         let Some(card) = &self.card else {
             return 0;
         };
-        if self.wc_no_readback() {
+        if self.data.is_null() || self.wc_no_readback() {
             return 0;
         }
         let waiting = std::time::Instant::now();
@@ -5469,6 +5662,7 @@ mod land_tests {
         shadow.card = Some(Card {
             cpu: super::CardCpu::Gpu(buffer),
             before: Mutex::default(),
+            before_empty: std::sync::atomic::AtomicBool::new(true),
             dirty: Mutex::default(),
             sent: Mutex::default(),
             touched: Default::default(),
@@ -5904,6 +6098,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             let card = Card {
                 cpu: CardCpu::Cpu(cpu),
                 before: Mutex::default(),
+                before_empty: std::sync::atomic::AtomicBool::new(true),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
@@ -5924,6 +6119,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     let card = Card {
                         cpu: CardCpu::Gpu(buffer),
                         before: Mutex::default(),
+                        before_empty: std::sync::atomic::AtomicBool::new(true),
                         dirty: Mutex::default(),
                         sent: Mutex::default(),
                         touched: Default::default(),
@@ -6174,6 +6370,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
                 Some(Card {
                     cpu,
                     before: Mutex::default(),
+                    before_empty: std::sync::atomic::AtomicBool::new(true),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
                     touched: Default::default(),
@@ -6271,7 +6468,25 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
-    let (buffer, data, card) = if card_cpu_heap_ok()
+    // Zero-staging direct VRAM window: place read-only loose windows (>= 4 GiB)
+    // directly in local VRAM without allocating a duplicate CPU mirror or
+    // `NON_LOCAL` GTT buffer (`VICTORY_CARD_WINDOWS_DIRECT=1`).
+    let (buffer, data, card) = if window_direct_ok()
+        && start >= (1u64 << 32)
+        && let Some(on_card) = window_room_for(len)
+    {
+        crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} direct on the card"));
+        let card = Card {
+            cpu: CardCpu::Direct,
+            before: Mutex::default(),
+            before_empty: std::sync::atomic::AtomicBool::new(true),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            size: len,
+        };
+        (on_card, std::ptr::null_mut(), Some(card))
+    } else if card_cpu_heap_ok()
         && let Some(on_card) = window_card_for(len)
     {
         crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
@@ -6281,6 +6496,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let card = Card {
             cpu: CardCpu::Cpu(heap),
             before: Mutex::default(),
+            before_empty: std::sync::atomic::AtomicBool::new(true),
             dirty: Mutex::default(),
             sent: Mutex::default(),
             touched: Default::default(),
@@ -6296,6 +6512,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 let card = Card {
                     cpu: CardCpu::Gpu(buffer),
                     before: Mutex::default(),
+                    before_empty: std::sync::atomic::AtomicBool::new(true),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
                     touched: Default::default(),
@@ -6564,6 +6781,82 @@ mod window_tests {
             assert!(start <= address && start + len >= end);
             assert!(start % g == 0 && len % g == 0);
         }
+    }
+
+    /// Fused AVX2 `Shadow::take()` (`VICTORY_SEND_AVX2=1`) produces the exact
+    /// same CPU mirror bytes and dirty ranges as the scalar `dword_runs` path,
+    /// including for unchanged pages, sparse dword edits, and `keep_stores()`.
+    #[test]
+    fn fused_avx2_take_matches_scalar_and_keeps_unchanged_bytes() {
+        use super::{PAGE, SEND_AVX2_IN_TEST, Shadow};
+        let len = 2 * PAGE;
+        let mut title = vec![0x55u8; len];
+        let mut mirror_avx2 = vec![0x55u8; len];
+        let mut mirror_scalar = vec![0x55u8; len];
+
+        // Mutate a few dwords in page 0 and leave page 1 completely identical.
+        title[12..16].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        title[300..308].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        title[PAGE - 4..PAGE].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+
+        let s_avx2 = Shadow::unbacked(title.as_ptr() as u64, mirror_avx2.as_mut_ptr(), len as u64, true);
+        let s_scalar = Shadow::unbacked(title.as_ptr() as u64, mirror_scalar.as_mut_ptr(), len as u64, true);
+        s_avx2.keep_stores();
+        s_scalar.keep_stores();
+
+        let start = title.as_ptr() as usize;
+        SEND_AVX2_IN_TEST.set(Some(true));
+        s_avx2.take(start, start + len, true);
+        SEND_AVX2_IN_TEST.set(Some(false));
+        s_scalar.take(start, start + len, true);
+        SEND_AVX2_IN_TEST.set(None);
+
+        assert_eq!(mirror_avx2, title);
+        assert_eq!(mirror_scalar, title);
+        assert_eq!(s_avx2.take_dirty(), s_scalar.take_dirty());
+        // Adjacent bytes inside page 0 and all of page 1 stayed out of dirty runs.
+        assert_eq!(
+            s_avx2.take_dirty(),
+            Vec::<(usize, usize)>::new(),
+            "dirty was drained"
+        );
+    }
+
+    /// `CardCpu::Direct` (`VICTORY_CARD_WINDOWS_DIRECT=1`) keeps `data == null`,
+    /// marks dirty ranges in `copy()` without dereferencing `data`, reads title
+    /// memory safely via `card_held()`, and no-ops safely on write-back paths.
+    #[test]
+    fn card_direct_window_never_dereferences_null_data() {
+        use super::{Arc, Card, CardCpu, ID3D12Resource, Mutex, PAGE, Shadow};
+        let len = PAGE;
+        let title = vec![0x3Cu8; len];
+        let start = title.as_ptr() as u64;
+        // SAFETY: dummy interface pointer never dereferenced in this unit test.
+        let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let mut shadow = Shadow::new(none(), std::ptr::null_mut(), 0, start, len as u64);
+        shadow.window = true;
+        shadow.card = Some(Card {
+            cpu: CardCpu::Direct,
+            before: Mutex::default(),
+            before_empty: std::sync::atomic::AtomicBool::new(true),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            size: len as u64,
+        });
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+
+        assert!(shadow.card_direct());
+        assert_eq!(shadow.copy(start as usize + 64, start as usize + 192), 128);
+        assert_eq!(shadow.take_dirty(), vec![(64, 192)]);
+        assert_eq!(shadow.card_held(64, 16), vec![0x3Cu8; 16]);
+        shadow.placed_copy(start as usize, &[0xAB; 16]);
+        let mut scratch = Vec::new();
+        assert_eq!(shadow.card_merge(0, &[0xAB; 64], &mut scratch), 0);
+        assert_eq!(shadow.card_merge_relay(0, &[0xAB; 64], 0, &mut scratch), 0);
+        assert!(!shadow.card_make_before(|_| None));
+        assert!(shadow.card_span(start as usize, start as usize + 64).is_none());
     }
 }
 

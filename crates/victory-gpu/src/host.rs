@@ -629,6 +629,85 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Maximum merged `GetWriteWatch` (`ask_once`) span in bytes
+/// (`VICTORY_ASK_SPAN_MB`, in MiB; defaults to 64 MiB on Wine with
+/// `proton-writewatch-fast`, `=0` restores legacy 4 MiB on Wine; unlimited on
+/// native Windows).
+fn resolve_ask_span(env_mb: Option<usize>, wine: bool) -> usize {
+    match env_mb {
+        Some(0) => {
+            if wine {
+                4 << 20
+            } else {
+                usize::MAX
+            }
+        }
+        Some(mb) => mb.saturating_mul(1 << 20),
+        None => {
+            if wine {
+                64 << 20
+            } else {
+                usize::MAX
+            }
+        }
+    }
+}
+
+fn ask_span_bytes() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let env_mb = std::env::var("VICTORY_ASK_SPAN_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        resolve_ask_span(env_mb, crate::switch::on_wine_runtime())
+    })
+}
+
+/// Below this much free commit/headroom a pressure trim runs even during a
+/// futile-reclaim backoff window.
+const FLOOR_COMMIT_BYTES: u64 = 1024 << 20;
+/// A pressure trim that gave back less than this much commit/headroom is
+/// treated as futile (ported from `victory-amd` `ecd57c1`).
+const FUTILE_RECLAIM_BYTES: u64 = 128 << 20;
+/// Duration to defer futile pressure trims when commit settles near the
+/// pressure watermark on 15.5 GiB RAM hosts.
+const FUTILE_BACKOFF_MS: u64 = 10_000;
+static FUTILE_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether futile low-commit pressure pool trims back off for 10 s
+/// (`VICTORY_COMMIT_BACKOFF`; default on under Wine, `=0` disables and trims
+/// on every pressured sweep as before).
+fn commit_backoff() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::toggled_wine_default("VICTORY_COMMIT_BACKOFF"))
+}
+
+/// Returns `true` when low commit alone (above [`FLOOR_COMMIT_BYTES`] and with
+/// no live `E_OUTOFMEMORY` refusal) should skip a futile pressure pool trim
+/// until the 10 s backoff expires.
+fn should_skip_futile_trim(headroom: Option<u64>, upload_refused: bool, now: u64, futile_until: u64) -> bool {
+    !upload_refused
+        && now < futile_until
+        && headroom.is_some_and(|bytes| bytes >= FLOOR_COMMIT_BYTES)
+}
+
+#[cfg(windows)]
+fn available_commit_headroom() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data filled in by the API.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: sized out pointer.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return None;
+    }
+    Some(if crate::on_wine() {
+        m.ullAvailPhys.min(m.ullAvailPageFile)
+    } else {
+        m.ullAvailPageFile
+    })
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
@@ -654,12 +733,34 @@ fn sweep() {
     crate::book::check();
     crate::residency::refresh();
     let pressured = crate::residency::pressured();
+    let refused = crate::residency::upload_refused();
     if pressured {
-        trim_spare_chunks_to(if crate::residency::upload_refused() { 0 } else { WARM_SPARE });
-        crate::list::trim_idle();
-        crate::shadow::trim_pool();
+        let backoff = commit_backoff();
+        let before = if backoff { available_commit_headroom() } else { None };
+        let skip = backoff && should_skip_futile_trim(before, refused, now, FUTILE_UNTIL_MS.load(Ordering::Relaxed));
+        if !skip {
+            // Always preserve `WARM_SPARE` (32 MiB) under normal host pressure
+            // to avoid per-second `vkAllocateMemory` storms on RADV; wipe to 0
+            // only on live `E_OUTOFMEMORY` refusal.
+            trim_spare_chunks_to(if refused { 0 } else { WARM_SPARE });
+            crate::list::trim_idle();
+            crate::shadow::trim_pool();
+            if backoff
+                && !refused
+                && let (Some(before_bytes), Some(after_bytes)) = (before, available_commit_headroom())
+                && after_bytes.saturating_sub(before_bytes) < FUTILE_RECLAIM_BYTES
+            {
+                let was = FUTILE_UNTIL_MS.swap(now.saturating_add(FUTILE_BACKOFF_MS), Ordering::Relaxed);
+                if was <= now {
+                    tracing::info!(
+                        headroom_after_mb = after_bytes >> 20,
+                        "commit reclaim gave nothing back: deferring pressure pool trims for 10 s (VICTORY_COMMIT_BACKOFF)"
+                    );
+                }
+            }
+        }
     }
-    if crate::residency::upload_refused() {
+    if refused {
         trim_spare_chunks_to(0);
         trim_buffer_pools();
     }
@@ -6459,8 +6560,10 @@ impl Host {
         if crate::watch::once() {
             #[allow(non_snake_case)]
             let MERGE_GAP: usize = if crate::on_wine() { 64 << 10 } else { 2 << 20 };
-            #[allow(non_snake_case)]
-            let MAX_SPAN: usize = if crate::on_wine() { 4 << 20 } else { usize::MAX };
+            // Maximum merged `ask_once` span in MiB (`VICTORY_ASK_SPAN_MB`;
+            // defaults to 64 MiB on Wine with `proton-writewatch-fast`, `=0`
+            // restores legacy 4 MiB on Wine; unlimited on native Windows).
+            let max_span: usize = ask_span_bytes();
             let mut ranges: Vec<(usize, usize)> = Vec::new();
             for list in runs {
                 for step in &list.deferred().copies {
@@ -6489,7 +6592,7 @@ impl Host {
                     match merged.last_mut() {
                         Some((prev_start, prev_end))
                             if start <= prev_end.saturating_add(MERGE_GAP)
-                                && end.max(*prev_end).saturating_sub(*prev_start) <= MAX_SPAN =>
+                                && end.max(*prev_end).saturating_sub(*prev_start) <= max_span =>
                         {
                             *prev_end = (*prev_end).max(end);
                         }
@@ -12129,6 +12232,31 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(band, RamBand::Watch);
         band = ram_band(band, 3857 * M, 7800 * M, 15900 * M, 3962 * M, 32 * 1024 * M, 11 * 1024 * M);
         assert_eq!(band, RamBand::Watch);
+    }
+
+    #[test]
+    fn futile_commit_reclaim_backoff_respects_floor_and_refusal() {
+        const GIB: u64 = 1 << 30;
+        // Above floor during backoff window -> skip futile pressure trim.
+        assert!(super::should_skip_futile_trim(Some(2 * GIB), false, 5_000, 10_000));
+        // Backoff expired -> resume trimming.
+        assert!(!super::should_skip_futile_trim(Some(2 * GIB), false, 10_000, 10_000));
+        // Below 1 GiB floor -> always trim even during backoff.
+        assert!(!super::should_skip_futile_trim(Some(GIB / 2), false, 5_000, 10_000));
+        // Live `E_OUTOFMEMORY` refusal -> never skip.
+        assert!(!super::should_skip_futile_trim(Some(2 * GIB), true, 5_000, 10_000));
+        // Unknown headroom -> do not skip.
+        assert!(!super::should_skip_futile_trim(None, false, 5_000, 10_000));
+    }
+
+    #[test]
+    fn ask_span_defaults_to_64mb_on_wine_and_zero_restores_4mb() {
+        assert_eq!(super::resolve_ask_span(None, true), 64 << 20);
+        assert_eq!(super::resolve_ask_span(Some(0), true), 4 << 20);
+        assert_eq!(super::resolve_ask_span(Some(128), true), 128 << 20);
+        assert_eq!(super::resolve_ask_span(None, false), usize::MAX);
+        assert_eq!(super::resolve_ask_span(Some(0), false), usize::MAX);
+        assert_eq!(super::resolve_ask_span(Some(32), false), 32 << 20);
     }
 
     #[test]
