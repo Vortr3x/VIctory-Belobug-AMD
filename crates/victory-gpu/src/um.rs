@@ -74,6 +74,39 @@ enum Mode {
     Off,
 }
 
+const AUTO_SERIES_X_MIN_GTT: u64 = 10 << 30;
+
+/// Returns `true` when `victory run` is running with the Series X console
+/// profile (explicit `--console series-x`, or `run` without `--console` since
+/// `victory run` defaults to `Console::SeriesX`).
+fn is_series_x_run() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    let mut is_run = false;
+    let mut console_arg: Option<&str> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if a == "run" && !is_run {
+            is_run = true;
+        } else if a == "--console" {
+            if let Some(val) = args.get(i + 1) {
+                console_arg = Some(val.as_str());
+                i += 1;
+            }
+        } else if let Some(val) = a.strip_prefix("--console=") {
+            console_arg = Some(val);
+        }
+        i += 1;
+    }
+    match console_arg {
+        Some(v) => v.eq_ignore_ascii_case("series-x"),
+        None => is_run,
+    }
+}
+
 /// `VICTORY_UM`: `auto` (default), `1`, or `0`.
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
@@ -666,6 +699,18 @@ fn load() -> Option<Um> {
         cleanup_instance(instance);
         return None;
     };
+    let gtt_bytes = memory.heap[kinds[ram as usize].heap as usize].size;
+    if mode == Mode::Auto && gtt_bytes < AUTO_SERIES_X_MIN_GTT && is_series_x_run() {
+        cleanup_instance(instance);
+        tracing::info!(
+            gtt_mb = gtt_bytes >> 20,
+            min_gtt_mb = AUTO_SERIES_X_MIN_GTT >> 20,
+            "unified memory: auto-disabled for --console series-x on <10 GiB GTT host \
+             (series-x UM pools touch ~7.1 GiB up front and can deadlock vkd3d_queue); \
+             use --console series-s (or >=24 GiB RAM / VICTORY_UM=1); falling back to Wave-4 path"
+        );
+        return None;
+    }
     let vram = card_memory(&memory);
 
     let priority = 1.0f32;

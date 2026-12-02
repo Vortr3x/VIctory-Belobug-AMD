@@ -32,7 +32,7 @@ class LauncherTests(unittest.TestCase):
         paths = {"victory_release": "/tmp/rel/victory.exe", "victory_diag": "/tmp/diag/victory.exe"}
 
         bal = build_preset("balanced_8g", base, sys_info, paths)
-        self.assertEqual(bal.console_profile, "series-x")
+        self.assertEqual(bal.console_profile, "series-s")
         self.assertEqual(bal.output_resolution, "1280x720")
         self.assertTrue(bal.use_gamescope)
         self.assertEqual((bal.gamescope_out_w, bal.gamescope_out_h), (2560, 1440))

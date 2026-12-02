@@ -426,7 +426,7 @@ class ProfileConfig:
     proton_path: str = ""
     fidelityfx_dir: str = ""
     # Console & title CLI
-    console_profile: str = "series-x"  # "series-x" | "series-s"
+    console_profile: str = "series-s"  # "series-s" (8 GiB UM default) | "series-x"
     unimplemented_policy: str = "trap"  # "trap" | "zero"
     extra_title_args: str = ""
     # Resolution & internal upscaling
@@ -508,7 +508,7 @@ def build_preset(preset_id: str, base: ProfileConfig, sys_info: SystemInfo, path
 
     if preset_id == "balanced_8g":
         cfg.name = "8 GiB Balanced (RX 6600)"
-        cfg.console_profile = "series-x"
+        cfg.console_profile = "series-s"
         cfg.output_resolution = "1280x720"
         cfg.render_scale = "1.0"
         cfg.upscaler = "auto"
