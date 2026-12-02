@@ -59,9 +59,9 @@ def build_env(cfg: ProfileConfig) -> dict[str, str]:
     if cfg.proton_no_fsync:
         env["PROTON_NO_FSYNC"] = "1"
 
-    # vkd3d-proton & Mesa RADV (local patched Mesa ICD for Unified Memory)
+    # vkd3d-proton & Mesa RADV (local patched Mesa ICD for Unified Memory; never force nosam)
     if cfg.use_mesa_icd:
-        icd_path = cfg.mesa_icd.strip() or detect_mesa_icd()
+        icd_path = cfg.mesa_icd_path.strip() or detect_mesa_icd()
         if icd_path and Path(icd_path).expanduser().is_file():
             env["VK_DRIVER_FILES"] = str(Path(icd_path).expanduser())
     if cfg.vkd3d_config.strip():
@@ -133,13 +133,33 @@ def build_env(cfg: ProfileConfig) -> dict[str, str]:
     env["VICTORY_COMPUTE_WAIT_MS"] = str(max(5000, int(cfg.compute_wait_ms)))
     env["VICTORY_COMPUTE_LATE_WAIT_MS"] = str(max(100, int(cfg.compute_late_wait_ms)))
     env["VICTORY_NO_WATCHDOG"] = "1" if cfg.no_watchdog else "0"
-    # Wave 4 visual/stability defaults & Phase-3 Unified Memory auto-activation
+    # Phase-3 Tier-2 Unified Memory & opt-in ports / pipeline book
     env["VICTORY_UM"] = cfg.um_mode.strip() or "auto"
+    if int(cfg.um_vram_mb) > 0:
+        env["VICTORY_UM_VRAM_MB"] = str(int(cfg.um_vram_mb))
+    if cfg.port_private:
+        env["VICTORY_PORT_PRIVATE"] = "1"
+    if cfg.pipeline_book:
+        env["VICTORY_PIPELINE_BOOK"] = "1"
+    # Wave 4A visuals & 8 GiB texture stack
+    env["VICTORY_DUAL_SOURCE"] = "1" if cfg.dual_source else "0"
+    env["VICTORY_SAMPLER_ORDER"] = "1" if cfg.sampler_order else "0"
+    env["VICTORY_TWIN_EXACT"] = "1" if cfg.twin_exact else "0"
     env["VICTORY_INDIRECT_REST"] = "1" if cfg.indirect_rest else "0"
+    env["VICTORY_AMBIENT_SPECULAR"] = "1,0" if cfg.ambient_specular else "0"
     if cfg.ambient_air.strip():
         env["VICTORY_AMBIENT_AIR"] = cfg.ambient_air.strip()
-    env["VICTORY_DUAL_SOURCE"] = "1" if cfg.dual_source else "0"
-    env["VICTORY_TWIN_EXACT"] = "1" if cfg.twin_exact else "0"
+    env["VICTORY_AMBIENT_NORMALS"] = "title" if cfg.ambient_title_normals else "0"
+    env["VICTORY_AMBIENT_CAMERA"] = "title" if cfg.ambient_title_normals else "0"
+    env["VICTORY_PC_HOLES"] = "1" if cfg.pc_holes else "0"
+    env["VICTORY_TEXTURES_IN_PC"] = "1" if cfg.textures_in_pc else "0"
+    env["VICTORY_OVER_CAP_RELAX"] = "1" if cfg.over_cap_relax else "0"
+    # Wave 4B watch / shadow / copy-prep / commit backoff
+    env["VICTORY_SEND_AVX2"] = "1" if cfg.send_avx2 else "0"
+    env["VICTORY_CARD_WINDOWS_DIRECT"] = "1" if cfg.card_windows_direct else "0"
+    env["VICTORY_WC_KEEP_STORES"] = "1" if cfg.wc_keep_stores else "0"
+    env["VICTORY_WATCH_FAST"] = "1" if cfg.watch_fast else "0"
+    env["VICTORY_COMMIT_BACKOFF"] = "1" if cfg.commit_backoff else "0"
     if cfg.log_level.strip():
         env["VICTORY_LOG"] = cfg.log_level.strip()
 

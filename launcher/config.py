@@ -397,20 +397,41 @@ def auto_detect_paths() -> dict[str, str]:
     return detected
 
 
-def validate_game_dump(game_exe: str) -> tuple[bool, str]:
+def validate_game_dump(game_exe: str, lang: str = "ru") -> tuple[bool, str]:
     """Check whether `game_exe` looks like a complete Xbox Series game package."""
     p = Path(game_exe.strip())
     if not game_exe.strip():
-        return False, "Не указан путь к game_scarlett_master.exe"
+        return False, ("Не указан путь к game_scarlett_master.exe" if lang == "ru" else "Path to game_scarlett_master.exe is empty")
     if not p.is_file():
-        return False, "Файл не найден"
+        return False, ("Файл не найден" if lang == "ru" else "File not found")
     parent = p.parent
     has_manifest = (parent / "MicrosoftGame.config").is_file()
     dlls = [f.name for f in parent.glob("*.dll")]
     size_mb = p.stat().st_size / (1024 * 1024)
     if has_manifest:
-        return True, f"Дамп найден ({size_mb:.1f} MiB, MicrosoftGame.config ✔, {len(dlls)} DLL)"
-    return True, f"Исполняемый файл найден ({size_mb:.1f} MiB, без MicrosoftGame.config)"
+        if lang == "ru":
+            return True, f"Дамп найден ({size_mb:.1f} MiB, MicrosoftGame.config ✔, {len(dlls)} DLL)"
+        return True, f"Dump ready ({size_mb:.1f} MiB, MicrosoftGame.config OK, {len(dlls)} DLLs)"
+    if lang == "ru":
+        return True, f"Исполняемый файл найден ({size_mb:.1f} MiB)"
+    return True, f"Executable found ({size_mb:.1f} MiB)"
+
+
+def check_vkd3d_release_status(vkd3d_dir: str, wine_prefix: str) -> tuple[bool, str]:
+    """Check whether Release (-O3) vkd3d-proton DLLs are deployed or staged."""
+    if wine_prefix:
+        core = Path(wine_prefix).expanduser() / "drive_c/windows/system32/d3d12core.dll"
+        if core.is_file():
+            mb = core.stat().st_size / (1024 * 1024)
+            if mb < 25.0:
+                return True, f"Prefix Release ({mb:.1f} MiB)"
+            return False, f"Prefix Debug -O0 ({mb:.0f} MiB!)"
+    if vkd3d_dir:
+        rel = Path(vkd3d_dir) / "build-rel-latest/libs/d3d12core/d3d12core.dll"
+        if rel.is_file():
+            mb = rel.stat().st_size / (1024 * 1024)
+            return True, f"Staged build-rel-latest ({mb:.1f} MiB)"
+    return False, "Bundled / unverified"
 
 
 @dataclass
@@ -478,16 +499,31 @@ class ProfileConfig:
     compute_late_wait_ms: int = 400  # VICTORY_COMPUTE_LATE_WAIT_MS
     no_watchdog: bool = True  # VICTORY_NO_WATCHDOG=1
     log_level: str = "info"  # VICTORY_LOG
-    # Wine / Proton / RADV / vkd3d-proton / Unified Memory env
-    mesa_icd: str = ""  # Path to patched Mesa RADV ICD JSON (empty = auto-detect)
+    # Wine / Proton / RADV / vkd3d-proton / Tier-2 Unified Memory
+    mesa_icd_path: str = ""  # Path to patched Mesa RADV ICD JSON (empty = auto-detect)
     use_mesa_icd: bool = True  # Export VK_DRIVER_FILES when patched Mesa RADV ICD is found
     um_mode: str = "auto"  # VICTORY_UM ("auto" | "1" | "0")
+    um_vram_mb: int = 0  # VICTORY_UM_VRAM_MB (0 = auto dynamic 4/4 GiB split on 8 GiB)
+    port_private: bool = False  # VICTORY_PORT_PRIVATE=1 (opt-in <4 GiB userptr + GPU canary)
+    pipeline_book: bool = False  # VICTORY_PIPELINE_BOOK=1 (record PSOs for warm --used)
     glibc_disable_rseq: bool = True  # GLIBC_TUNABLES=glibc.pthread.rseq=0
-    # Wave 4 visual & stability defaults
-    indirect_rest: bool = False  # VICTORY_INDIRECT_REST=0 on Wine
-    ambient_air: str = "1.5"  # VICTORY_AMBIENT_AIR=1.5
+    # Wave 4A visuals & 8 GiB texture stack
     dual_source: bool = True  # VICTORY_DUAL_SOURCE=1
+    sampler_order: bool = True  # VICTORY_SAMPLER_ORDER=1
     twin_exact: bool = True  # VICTORY_TWIN_EXACT=1
+    indirect_rest: bool = False  # VICTORY_INDIRECT_REST=0 on Wine
+    ambient_specular: bool = True  # VICTORY_AMBIENT_SPECULAR=1,0
+    ambient_air: str = "1.5"  # VICTORY_AMBIENT_AIR=1.5
+    ambient_title_normals: bool = True  # VICTORY_AMBIENT_NORMALS=title & VICTORY_AMBIENT_CAMERA=title
+    pc_holes: bool = True  # VICTORY_PC_HOLES=1
+    textures_in_pc: bool = True  # VICTORY_TEXTURES_IN_PC=1
+    over_cap_relax: bool = True  # VICTORY_OVER_CAP_RELAX=1
+    # Wave 4B watch / shadow / copy-prep / commit backoff
+    send_avx2: bool = True  # VICTORY_SEND_AVX2=1
+    card_windows_direct: bool = True  # VICTORY_CARD_WINDOWS_DIRECT=1
+    wc_keep_stores: bool = True  # VICTORY_WC_KEEP_STORES=1
+    watch_fast: bool = True  # VICTORY_WATCH_FAST=1
+    commit_backoff: bool = True  # VICTORY_COMMIT_BACKOFF=1
     winedebug: str = "-all"
     winedlloverrides: str = "d3d12,d3d12core,dxgi=n,b"
     vkd3d_config: str = ""
@@ -628,8 +664,13 @@ class LauncherState:
                         saved_exe = str(pdata.get("game_exe", "")).strip()
                         if (not saved_exe or not Path(saved_exe).is_file()) and detected.get("game_exe"):
                             pdata["game_exe"] = detected["game_exe"]
-                        if not str(pdata.get("mesa_icd", "")).strip() and detected.get("mesa_icd"):
-                            pdata["mesa_icd"] = detected["mesa_icd"]
+                        # Migrate legacy mesa_icd -> mesa_icd_path transparently
+                        if not str(pdata.get("mesa_icd_path", "")).strip():
+                            legacy_icd = str(pdata.get("mesa_icd", "")).strip()
+                            if legacy_icd and Path(legacy_icd).is_file():
+                                pdata["mesa_icd_path"] = legacy_icd
+                            elif detected.get("mesa_icd"):
+                                pdata["mesa_icd_path"] = detected["mesa_icd"]
                     return state
             except Exception:
                 pass
@@ -647,7 +688,8 @@ class LauncherState:
                 else (sys_info.base_proton_paths[0] if sys_info.base_proton_paths else sys_info.custom_proton_path)
             ),
             fidelityfx_dir=detected.get("fidelityfx_dir", ""),
-            mesa_icd=detected.get("mesa_icd", ""),
+            mesa_icd_path=detected.get("mesa_icd", ""),
+            use_mesa_icd=bool(detected.get("mesa_icd")),
             gamescope_out_w=sys_info.monitor_w,
             gamescope_out_h=sys_info.monitor_h,
         )
@@ -667,6 +709,8 @@ class LauncherState:
             raw = self.profiles[first_key]
         valid_fields = set(ProfileConfig.__dataclass_fields__.keys())
         filtered = {k: v for k, v in raw.items() if k in valid_fields}
+        if not filtered.get("mesa_icd_path") and raw.get("mesa_icd"):
+            filtered["mesa_icd_path"] = str(raw["mesa_icd"])
         return ProfileConfig(**filtered)
 
     def set_profile(self, prof: ProfileConfig) -> None:

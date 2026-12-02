@@ -74,6 +74,43 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(parse_resolution("1664x936"), (1664, 936))
         self.assertEqual(spec.cwd, Path("/tmp/v_test_cache"))
 
+    def test_wave4_and_unified_memory_env_switches(self) -> None:
+        cfg = ProfileConfig(
+            cache_dir="/tmp/v_test_cache",
+            data_dir="/tmp/v_test_data",
+            um_mode="auto",
+            um_vram_mb=4096,
+            port_private=True,
+            pipeline_book=True,
+            ambient_specular=True,
+            ambient_title_normals=True,
+            ambient_air="1.5",
+            use_mesa_icd=False,
+        )
+        env = build_env(cfg)
+        self.assertEqual(env["VICTORY_UM"], "auto")
+        self.assertEqual(env["VICTORY_UM_VRAM_MB"], "4096")
+        self.assertEqual(env["VICTORY_PORT_PRIVATE"], "1")
+        self.assertEqual(env["VICTORY_PIPELINE_BOOK"], "1")
+        self.assertEqual(env["VICTORY_DUAL_SOURCE"], "1")
+        self.assertEqual(env["VICTORY_SAMPLER_ORDER"], "1")
+        self.assertEqual(env["VICTORY_TWIN_EXACT"], "1")
+        self.assertEqual(env["VICTORY_INDIRECT_REST"], "0")
+        self.assertEqual(env["VICTORY_AMBIENT_SPECULAR"], "1,0")
+        self.assertEqual(env["VICTORY_AMBIENT_NORMALS"], "title")
+        self.assertEqual(env["VICTORY_AMBIENT_CAMERA"], "title")
+        self.assertEqual(env["VICTORY_PC_HOLES"], "1")
+        self.assertEqual(env["VICTORY_TEXTURES_IN_PC"], "1")
+        self.assertEqual(env["VICTORY_OVER_CAP_RELAX"], "1")
+        self.assertEqual(env["VICTORY_SEND_AVX2"], "1")
+        self.assertEqual(env["VICTORY_CARD_WINDOWS_DIRECT"], "1")
+        self.assertEqual(env["VICTORY_WC_KEEP_STORES"], "1")
+        self.assertEqual(env["VICTORY_WATCH_FAST"], "1")
+        self.assertEqual(env["VICTORY_COMMIT_BACKOFF"], "1")
+        self.assertEqual(env["GLIBC_TUNABLES"], "glibc.pthread.rseq=0")
+        self.assertNotIn("VK_DRIVER_FILES", env)
+        self.assertNotIn("RADV_PERFTEST", env)
+
 
 if __name__ == "__main__":
     unittest.main()
