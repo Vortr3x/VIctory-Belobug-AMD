@@ -58,6 +58,7 @@ EOF
   esac
 done
 
+(( DRY_RUN )) && export VICTORY_DRY_RUN=1
 victory_load_env
 
 CONSOLE="$(victory_detect_console)"

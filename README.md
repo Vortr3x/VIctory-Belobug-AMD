@@ -161,12 +161,22 @@ What the launcher handles automatically:
 
 ## Shader Precompilation & Game Launch Guide (CLI Scripts)
 
-Alongside `./victory-launcher`, the repository provides four portable bash
-scripts (`env.sh`, `shaders.sh`, `warm.sh`, `run.sh`) that auto-detect
-`Proton-VIctory-WriteWatch` (or `Proton - Experimental`), `WINEPREFIX`,
-`victory.exe`, your local patched Mesa RADV ICD (`radeon_icd.x86_64.json`),
-and your game dump — running from `CACHE_DIR` so `vkd3d-proton.cache` never
-pollutes the repository root.
+Alongside `./victory-launcher`, the repository provides five portable bash
+scripts (`setup.sh`, `env.sh`, `shaders.sh`, `warm.sh`, `run.sh`) that
+auto-detect `Proton-VIctory-WriteWatch` (automatically installing/repairing it
+via `./setup.sh` when missing or unpatched; set `AUTO_INSTALL_PROTON=0` to
+disable), `WINEPREFIX`, `victory.exe`, your local patched Mesa RADV ICD
+(`radeon_icd.x86_64.json`), and your game dump — running from `CACHE_DIR` so
+`vkd3d-proton.cache` never pollutes the repository root.
+
+### 0. Install / repair Custom Proton (`./setup.sh`)
+
+```bash
+# Automatically invoked by shaders.sh / warm.sh / run.sh if Proton-VIctory-WriteWatch
+# is missing or unpatched, or run manually anytime (stock Proton is never modified):
+./setup.sh                  # passes through --base-proton, --proton-mode, --ntdll-file
+./setup.sh --dry-run        # preview install command without modifying disk
+```
 
 ### 1. Optional local overrides (`env.local.sh` or `victory.toml`)
 

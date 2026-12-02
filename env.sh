@@ -17,6 +17,8 @@ _caller_mangohud="${MANGOHUD-}"
 _caller_gamemode="${GAMEMODE-}"
 _caller_pipeline_book="${PIPELINE_BOOK-}"
 _caller_mesa_icd="${MESA_ICD-}"
+_caller_auto_install_proton="${AUTO_INSTALL_PROTON-}"
+_caller_proton_custom_dir="${PROTON_CUSTOM_DIR-}"
 
 if [[ -f "$VICTORY_ROOT/env.local.sh" ]]; then
   # shellcheck source=/dev/null
@@ -32,8 +34,11 @@ fi
 [[ -n "$_caller_gamemode" ]] && GAMEMODE="$_caller_gamemode"
 [[ -n "$_caller_pipeline_book" ]] && PIPELINE_BOOK="$_caller_pipeline_book"
 [[ -n "$_caller_mesa_icd" ]] && MESA_ICD="$_caller_mesa_icd"
+[[ -n "$_caller_auto_install_proton" ]] && AUTO_INSTALL_PROTON="$_caller_auto_install_proton"
+[[ -n "$_caller_proton_custom_dir" ]] && PROTON_CUSTOM_DIR="$_caller_proton_custom_dir"
 unset _caller_diag _caller_um _caller_console _caller_output \
-      _caller_gamescope _caller_mangohud _caller_gamemode _caller_pipeline_book _caller_mesa_icd
+      _caller_gamescope _caller_mangohud _caller_gamemode _caller_pipeline_book \
+      _caller_mesa_icd _caller_auto_install_proton _caller_proton_custom_dir
 
 victory_to_wine_path() {
   local raw="${1:-}"
@@ -49,6 +54,30 @@ victory_to_wine_path() {
   printf 'Z:%s\n' "${abs//\//\\}"
 }
 
+victory_ntdll_is_patched() {
+  local ntdll="${1:-}/files/lib/wine/x86_64-unix/ntdll.so"
+  [[ -f "$ntdll" ]] || return 1
+  grep -a -q 'WINE_WW_VIEWS' "$ntdll" 2>/dev/null && return 0
+  grep -a -q 'ww_rwlock' "$ntdll" 2>/dev/null && grep -a -q 'ww_ranges' "$ntdll" 2>/dev/null
+}
+
+victory_custom_proton_dir() {
+  if [[ -n "${PROTON_CUSTOM_DIR:-}" ]]; then
+    printf '%s\n' "$PROTON_CUSTOM_DIR"
+    return 0
+  fi
+  local cand
+  for cand in \
+    "$HOME/.local/share/Steam/compatibilitytools.d/Proton-VIctory-WriteWatch" \
+    "$HOME/.steam/steam/compatibilitytools.d/Proton-VIctory-WriteWatch"; do
+    if [[ -d "$cand" ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  printf '%s\n' "$HOME/.local/share/Steam/compatibilitytools.d/Proton-VIctory-WriteWatch"
+}
+
 victory_detect_proton() {
   local cand
   if [[ -n "${PROTON:-}" ]]; then
@@ -60,20 +89,41 @@ victory_detect_proton() {
       return 1
     fi
   else
-    local candidates=(
-      "$HOME/.local/share/Steam/compatibilitytools.d/Proton-VIctory-WriteWatch"
-      "$HOME/.steam/steam/compatibilitytools.d/Proton-VIctory-WriteWatch"
-      "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental"
-      "$HOME/.steam/steam/steamapps/common/Proton - Experimental"
-    )
-    for cand in "${candidates[@]}" \
-      "$HOME/.local/share/Steam/compatibilitytools.d"/GE-Proton* \
-      "$HOME/.local/share/Steam/steamapps/common"/Proton*; do
-      if [[ -x "$cand/files/bin/wine" ]]; then
-        PROTON_DIR="$cand"
-        break
+    local custom_dir
+    custom_dir="$(victory_custom_proton_dir)"
+    if [[ -x "$custom_dir/files/bin/wine" ]] && victory_ntdll_is_patched "$custom_dir"; then
+      PROTON_DIR="$custom_dir"
+    elif [[ "${AUTO_INSTALL_PROTON:-1}" != "0" ]] && [[ -x "$VICTORY_ROOT/setup.sh" ]]; then
+      if [[ "${VICTORY_DRY_RUN:-0}" == "1" ]]; then
+        echo "# [setup] Proton-VIctory-WriteWatch missing or unpatched at $custom_dir — would auto-run: $VICTORY_ROOT/setup.sh (set AUTO_INSTALL_PROTON=0 to disable)"
+      else
+        echo "[setup] Proton-VIctory-WriteWatch missing or unpatched — installing via $VICTORY_ROOT/setup.sh ..." >&2
+        if "$VICTORY_ROOT/setup.sh"; then
+          custom_dir="$(victory_custom_proton_dir)"
+          if [[ -x "$custom_dir/files/bin/wine" ]]; then
+            PROTON_DIR="$custom_dir"
+          fi
+        else
+          echo "[warn] setup.sh failed — falling back to available Steam Proton." >&2
+        fi
       fi
-    done
+    fi
+
+    if [[ -z "${PROTON_DIR:-}" ]]; then
+      local candidates=(
+        "$custom_dir"
+        "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental"
+        "$HOME/.steam/steam/steamapps/common/Proton - Experimental"
+      )
+      for cand in "${candidates[@]}" \
+        "$HOME/.local/share/Steam/compatibilitytools.d"/GE-Proton* \
+        "$HOME/.local/share/Steam/steamapps/common"/Proton*; do
+        if [[ -x "$cand/files/bin/wine" ]]; then
+          PROTON_DIR="$cand"
+          break
+        fi
+      done
+    fi
   fi
 
   if [[ -n "${PROTON_DIR:-}" ]]; then

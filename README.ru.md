@@ -162,12 +162,22 @@ test_titles = []
 
 ## Прекомпиляция шейдеров и запуск игры (CLI-скрипты)
 
-Помимо `./victory-launcher`, в корне репозитория есть четыре переносимых
-bash-скрипта (`env.sh`, `shaders.sh`, `warm.sh`, `run.sh`), которые сами
-находят `Proton-VIctory-WriteWatch` (или `Proton - Experimental`),
-`WINEPREFIX`, `victory.exe`, локальный ICD патченной Mesa RADV
-(`radeon_icd.x86_64.json`) и дамп игры — и запускаются из `CACHE_DIR`, чтобы
-`vkd3d-proton.cache` никогда не засорял репозиторий.
+Помимо `./victory-launcher`, в корне репозитория есть пять переносимых
+bash-скриптов (`setup.sh`, `env.sh`, `shaders.sh`, `warm.sh`, `run.sh`),
+которые сами находят `Proton-VIctory-WriteWatch` (автоматически устанавливая
+или восстанавливая его через `./setup.sh`, если он отсутствует или не пропатчен;
+`AUTO_INSTALL_PROTON=0` отключает), `WINEPREFIX`, `victory.exe`, локальный ICD
+патченной Mesa RADV (`radeon_icd.x86_64.json`) и дамп игры — и запускаются из
+`CACHE_DIR`, чтобы `vkd3d-proton.cache` никогда не засорял репозиторий.
+
+### 0. Установка / восстановление кастомного Proton (`./setup.sh`)
+
+```bash
+# Вызывается автоматически из shaders.sh / warm.sh / run.sh, если Proton-VIctory-WriteWatch
+# не установлен или не пропатчен; также можно запустить вручную (стоковый Proton не трогается):
+./setup.sh                  # поддерживает --base-proton, --proton-mode, --ntdll-file
+./setup.sh --dry-run        # предпросмотр без изменений на диске
+```
 
 ### 1. Локальные переопределения (`env.local.sh` или `victory.toml`)
 

@@ -45,6 +45,7 @@ EOF
   esac
 done
 
+(( DRY_RUN )) && export VICTORY_DRY_RUN=1
 victory_load_env
 
 if [[ ! -f "$VICTORY_EXE" ]]; then
