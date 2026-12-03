@@ -257,6 +257,16 @@ def detect_system_info() -> SystemInfo:
     return info
 
 
+def _has_game_manifest(directory: Path) -> bool:
+    """Case-insensitive check for MicrosoftGame.config on Linux filesystems."""
+    return (directory / "MicrosoftGame.config").is_file() or (directory / "MicrosoftGame.Config").is_file()
+
+
+def _dir_looks_complete_dump(directory: Path) -> bool:
+    """Return True if `directory` has MicrosoftGame.Config or the title's sidecar DLLs."""
+    return _has_game_manifest(directory) or (directory / "XboxBvhBuilder.dll").is_file() or (directory / "Bink2Scarlett.dll").is_file()
+
+
 def auto_detect_paths() -> dict[str, str]:
     """Scan standard Linux paths & existing configs for game dump, victory.exe, cache/data, prefix."""
     root = repo_root()
@@ -312,7 +322,7 @@ def auto_detect_paths() -> dict[str, str]:
         except OSError:
             pass
 
-    # Search known dump directories first (recognizing both GTAVI and "GTA 6"), then scan standard roots.
+    # Search known dump directories first (recognizing GTAVI / GTA 6 and preferring complete dumps with MicrosoftGame.Config).
     if not detected["game_exe"]:
         direct_dirs = [
             root.parent / "GTAVI",
@@ -320,14 +330,25 @@ def auto_detect_paths() -> dict[str, str]:
             Path("/mnt/d_drive/GTAVI"),
             Path("/mnt/d_drive/GTA 6"),
         ]
+        fallback_exe = ""
         for d in direct_dirs:
-            hit = d / "game_scarlett_master.exe"
-            if hit.is_file():
-                if (d / "MicrosoftGame.config").is_file():
-                    detected["game_exe"] = str(hit)
-                    break
-                if not detected["game_exe"]:
-                    detected["game_exe"] = str(hit)
+            candidates = [d / "game_scarlett_master.exe"]
+            if d.is_dir():
+                try:
+                    candidates.extend(sorted(d.glob("*/game_scarlett_master.exe")))
+                except OSError:
+                    pass
+            for hit in candidates:
+                if hit.is_file():
+                    if _dir_looks_complete_dump(hit.parent):
+                        detected["game_exe"] = str(hit)
+                        break
+                    if not fallback_exe:
+                        fallback_exe = str(hit)
+            if detected["game_exe"]:
+                break
+        if not detected["game_exe"] and fallback_exe:
+            detected["game_exe"] = fallback_exe
 
     if not detected["game_exe"]:
         search_roots = [
@@ -346,17 +367,17 @@ def auto_detect_paths() -> dict[str, str]:
                     for hit in sr.glob(depth_pat):
                         if hit.is_file() and hit.resolve() not in seen:
                             seen.add(hit.resolve())
-                            # Prefer directory that also contains MicrosoftGame.config
-                            if (hit.parent / "MicrosoftGame.config").is_file():
+                            # Prefer directory that also contains MicrosoftGame.Config / sidecar DLLs
+                            if _dir_looks_complete_dump(hit.parent):
                                 detected["game_exe"] = str(hit)
                                 break
                             if not detected["game_exe"]:
                                 detected["game_exe"] = str(hit)
-                    if detected["game_exe"] and (Path(detected["game_exe"]).parent / "MicrosoftGame.config").is_file():
+                    if detected["game_exe"] and _dir_looks_complete_dump(Path(detected["game_exe"]).parent):
                         break
             except OSError:
                 pass
-            if detected["game_exe"] and (Path(detected["game_exe"]).parent / "MicrosoftGame.config").is_file():
+            if detected["game_exe"] and _dir_looks_complete_dump(Path(detected["game_exe"]).parent):
                 break
 
     # Detect existing Wine prefix
@@ -405,16 +426,16 @@ def validate_game_dump(game_exe: str, lang: str = "ru") -> tuple[bool, str]:
     if not p.is_file():
         return False, ("Файл не найден" if lang == "ru" else "File not found")
     parent = p.parent
-    has_manifest = (parent / "MicrosoftGame.config").is_file()
+    has_manifest = _has_game_manifest(parent)
     dlls = [f.name for f in parent.glob("*.dll")]
     size_mb = p.stat().st_size / (1024 * 1024)
     if has_manifest:
         if lang == "ru":
-            return True, f"Дамп найден ({size_mb:.1f} MiB, MicrosoftGame.config ✔, {len(dlls)} DLL)"
-        return True, f"Dump ready ({size_mb:.1f} MiB, MicrosoftGame.config OK, {len(dlls)} DLLs)"
+            return True, f"Дамп найден ({size_mb:.1f} MiB, MicrosoftGame.Config ✔, {len(dlls)} DLL)"
+        return True, f"Dump ready ({size_mb:.1f} MiB, MicrosoftGame.Config OK, {len(dlls)} DLLs)"
     if lang == "ru":
-        return True, f"Исполняемый файл найден ({size_mb:.1f} MiB)"
-    return True, f"Executable found ({size_mb:.1f} MiB)"
+        return True, f"Исполняемый файл найден ({size_mb:.1f} MiB, без MicrosoftGame.Config — проверьте папку с DLL)"
+    return True, f"Executable found ({size_mb:.1f} MiB, no MicrosoftGame.Config — verify DLL folder)"
 
 
 def check_vkd3d_release_status(vkd3d_dir: str, wine_prefix: str) -> tuple[bool, str]:
@@ -662,8 +683,13 @@ class LauncherState:
                 if state.profiles:
                     for pdata in state.profiles.values():
                         saved_exe = str(pdata.get("game_exe", "")).strip()
-                        if (not saved_exe or not Path(saved_exe).is_file()) and detected.get("game_exe"):
-                            pdata["game_exe"] = detected["game_exe"]
+                        best_exe = detected.get("game_exe", "")
+                        if best_exe and (
+                            not saved_exe
+                            or not Path(saved_exe).is_file()
+                            or (not _dir_looks_complete_dump(Path(saved_exe).parent) and _dir_looks_complete_dump(Path(best_exe).parent))
+                        ):
+                            pdata["game_exe"] = best_exe
                         # Migrate legacy mesa_icd -> mesa_icd_path transparently
                         if not str(pdata.get("mesa_icd_path", "")).strip():
                             legacy_icd = str(pdata.get("mesa_icd", "")).strip()

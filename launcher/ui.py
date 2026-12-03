@@ -59,6 +59,7 @@ from .proton_installer import (
     init_or_repair_prefix,
     install_custom_proton,
     install_desktop_entry,
+    prefix_needs_repair,
 )
 from .runner import build_launch_spec, stop_wineserver
 
@@ -198,6 +199,7 @@ TR: dict[str, dict[str, str]] = {
         "dlg_install_proton": "Proton-VIctory-WriteWatch ещё не установлен.\nУстановить его автоматически сейчас и запустить игру?",
         "dlg_no_file": "Файл не найден",
         "save_log_title": "Сохранить лог",
+        "hint_code_53": "[Подсказка] Код 53 = STATUS_DLL_NOT_FOUND (0xC0000135): Wine не нашёл обязательную DLL (обычно libvkd3d-1.dll / d3d12*.dll / dxgi.dll / vcruntime140.dll). Нажмите «Починить префикс + vkd3d» во вкладке «Стек и Proton» или запустите ./setup.sh; для диагностики выберите WINEDEBUG=+loaddll.",
     },
     "en": {
         "title": "VIctory-Linux",
@@ -330,6 +332,7 @@ TR: dict[str, dict[str, str]] = {
         "dlg_install_proton": "Proton-VIctory-WriteWatch is not installed yet.\nInstall it automatically now and launch?",
         "dlg_no_file": "File not found",
         "save_log_title": "Save Log",
+        "hint_code_53": "[Hint] Exit code 53 = STATUS_DLL_NOT_FOUND (0xC0000135): Wine could not load a required DLL (usually libvkd3d-1.dll / d3d12*.dll / dxgi.dll / vcruntime140.dll). Click 'Repair Prefix + vkd3d' under Proton / Stack or run ./setup.sh; set WINEDEBUG=+loaddll to trace the exact DLL.",
     },
 }
 
@@ -2561,7 +2564,7 @@ class LauncherWindow(QMainWindow):
 
         self._run_background_task("Install Proton-VIctory-WriteWatch", task, on_done=after)
 
-    def _init_prefix_async(self) -> None:
+    def _init_prefix_async(self, _checked: bool = False, auto_action: str = "") -> None:
         pdir = self.ed_active_proton.text().strip()
         pfx = self.ed_wine_prefix.text().strip()
         vkd3d_dir = self.ed_vkd3d_dir.text().strip()
@@ -2570,7 +2573,11 @@ class LauncherWindow(QMainWindow):
             ok = init_or_repair_prefix(pdir, pfx, vkd3d_dir, log=log)
             return ok, ("Prefix ready" if ok else "Prefix repair failed")
 
-        self._run_background_task("Repair Wine Prefix + Release vkd3d-proton", task)
+        def after(ok: bool, _msg: str) -> None:
+            if ok and auto_action:
+                self._start_action(auto_action)
+
+        self._run_background_task("Repair Wine Prefix + Release vkd3d-proton", task, on_done=after if auto_action else None)
 
     def _install_desktop(self) -> None:
         desktop = install_desktop_entry(log=self._append_log)
@@ -2608,6 +2615,11 @@ class LauncherWindow(QMainWindow):
             return
         if action == "run" and not Path(prof.game_exe).is_file():
             QMessageBox.warning(self, "game_scarlett_master.exe", f"{self.t('dlg_no_file')}:\n{prof.game_exe}")
+            return
+
+        if prefix_needs_repair(prof.wine_prefix):
+            self._append_log("[Prefix] Missing required DLLs in system32 (prevents exit code 53) — repairing prefix...")
+            self._init_prefix_async(auto_action=action)
             return
 
         spec = build_launch_spec(prof, action=action)
@@ -2652,6 +2664,8 @@ class LauncherWindow(QMainWindow):
         self.lbl_status.setText(f"Exit {rc}")
         self.lbl_kpi_state_v.setText(f"Exit {rc}")
         self._append_log(f"═══ Process exited (code {rc}) ═══")
+        if rc == 53:
+            self._append_log(f"[ERROR] {self.t('hint_code_53')}")
 
     # ── Logging ───────────────────────────────────────────────────────────────
 

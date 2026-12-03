@@ -14,6 +14,7 @@ from .proton_installer import (
     install_bin_symlink,
     install_custom_proton,
     install_desktop_entry,
+    prefix_needs_repair,
 )
 from .runner import build_launch_spec, stop_wineserver
 
@@ -74,6 +75,9 @@ def run_cli(args: argparse.Namespace) -> int:
             init_or_repair_prefix(str(custom_dir), prof.wine_prefix, detected.get("vkd3d_dir", ""), log=print)
             state.set_profile(prof)
             state.save()
+        elif prefix_needs_repair(prof.wine_prefix):
+            print("[Launcher] Инициализирую/чиню Wine-префикс (vkd3d-proton, dxgi, libvkd3d-*.dll)...")
+            init_or_repair_prefix(prof.proton_path, prof.wine_prefix, detected.get("vkd3d_dir", ""), log=print)
         spec = build_launch_spec(prof, action=action)
         print(spec.shell_preview())
         try:

@@ -406,13 +406,47 @@ def _is_vkd3d_debug_build(build_dir: Path) -> bool:
         return False
 
 
+def proton_dll_paths(proton_dir: str | Path) -> list[str]:
+    """Return existing Wine DLL search directories inside a Proton distribution."""
+    pdir = Path(proton_dir).expanduser()
+    rels = [
+        "files/lib/vkd3d/x86_64-windows",
+        "files/lib/vkd3d",
+        "files/lib/wine/vkd3d-proton/x86_64-windows",
+        "files/lib/wine/dxvk/x86_64-windows",
+        "files/lib/wine/x86_64-windows",
+        "files/lib64/wine/vkd3d-proton",
+        "files/lib64/wine/dxvk",
+        "files/lib64/wine/x86_64-windows",
+    ]
+    out: list[str] = []
+    for rel in rels:
+        cand = pdir / rel
+        if cand.is_dir():
+            out.append(str(cand))
+    return out
+
+
+def prefix_needs_repair(prefix_dir: str | Path) -> bool:
+    """Return True if a Wine prefix is uninitialized or missing required vkd3d/d3d12/dxgi DLLs."""
+    sys32 = Path(prefix_dir).expanduser() / "drive_c/windows/system32"
+    if not sys32.is_dir():
+        return True
+    required = ("d3d12.dll", "d3d12core.dll", "dxgi.dll", "libvkd3d-1.dll", "vcruntime140.dll")
+    for name in required:
+        p = sys32 / name
+        if not p.is_file() or p.stat().st_size == 0:
+            return True
+    return False
+
+
 def init_or_repair_prefix(
     proton_dir: str,
     prefix_dir: str,
     vkd3d_override_dir: str = "",
     log: LogFn = print,
 ) -> bool:
-    """Initialize Wine prefix via the chosen Proton and ensure Release vkd3d-proton DLLs are installed."""
+    """Initialize Wine prefix via the chosen Proton and ensure Release vkd3d-proton & libvkd3d DLLs are installed."""
     pdir = Path(proton_dir)
     wine = pdir / "files/bin/wine"
     wineserver = pdir / "files/bin/wineserver"
@@ -425,6 +459,10 @@ def init_or_repair_prefix(
     env = os.environ.copy()
     env["WINEPREFIX"] = str(pfx)
     env["WINEDEBUG"] = "-all"
+    dll_paths = proton_dll_paths(pdir)
+    if dll_paths:
+        prev = env.get("WINEDLLPATH", "")
+        env["WINEDLLPATH"] = ":".join(dll_paths + ([prev] if prev else []))
 
     if not (pfx / "drive_c/windows/system32").is_dir():
         log(f"[Prefix] Инициализирую новый Wine-префикс: {pfx}...")
@@ -437,6 +475,40 @@ def init_or_repair_prefix(
     if not sys32.is_dir():
         log("[ERROR] Не удалось создать drive_c/windows/system32 в префиксе.")
         return False
+
+    # Copy Proton's libvkd3d-*.dll (required by wined3d.dll -> d3dcompiler_47.dll; wineboot -u
+    # skips default_pfx's broken relative symlinks to libvkd3d-1.dll -> exit code 53 STATUS_DLL_NOT_FOUND).
+    copied_vkd3d: list[str] = []
+    for rel, dest_dir in [
+        ("files/lib/vkd3d/x86_64-windows", sys32),
+        ("files/lib/vkd3d/i386-windows", pfx / "drive_c/windows/syswow64"),
+    ]:
+        src_dir = pdir / rel
+        if src_dir.is_dir() and dest_dir.is_dir():
+            for dll_name in ("libvkd3d-1.dll", "libvkd3d-shader-1.dll", "libvkd3d-utils-1.dll"):
+                src = src_dir / dll_name
+                if src.is_file():
+                    dst = dest_dir / dll_name
+                    if dst.is_symlink():
+                        dst.unlink()
+                    shutil.copy2(src, dst)
+                    if dest_dir == sys32:
+                        copied_vkd3d.append(dll_name)
+    if copied_vkd3d:
+        log(f"[Prefix] Установлены {', '.join(copied_vkd3d)} из {pdir.name} ✔")
+
+    # Ensure vcruntime140 DLLs exist in system32 for victory.exe
+    for rel in ["files/lib/wine/x86_64-windows", "files/lib64/wine/x86_64-windows"]:
+        src_dir = pdir / rel
+        if src_dir.is_dir():
+            for dll_name in ("vcruntime140.dll", "vcruntime140_1.dll"):
+                src = src_dir / dll_name
+                dst = sys32 / dll_name
+                if src.is_file() and (not dst.is_file() or dst.is_symlink()):
+                    if dst.is_symlink():
+                        dst.unlink()
+                    shutil.copy2(src, dst)
+            break
 
     # Find best Release (-O3) vkd3d-proton DLLs: prefer build-rel-latest, never install -O0 debug builds.
     dll_sources: list[tuple[Path, Path, str]] = []

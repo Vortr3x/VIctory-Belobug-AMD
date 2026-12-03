@@ -130,6 +130,20 @@ victory_detect_proton() {
     export PROTON_DIR
     export WINE_BIN="${WINE_BIN:-$PROTON_DIR/files/bin/wine}"
     export WINESERVER_BIN="${WINESERVER_BIN:-$PROTON_DIR/files/bin/wineserver}"
+    local dllp="" cand_dir
+    for cand_dir in \
+      "$PROTON_DIR/files/lib/vkd3d/x86_64-windows" \
+      "$PROTON_DIR/files/lib/vkd3d" \
+      "$PROTON_DIR/files/lib/wine/vkd3d-proton/x86_64-windows" \
+      "$PROTON_DIR/files/lib/wine/dxvk/x86_64-windows" \
+      "$PROTON_DIR/files/lib/wine/x86_64-windows"; do
+      if [[ -d "$cand_dir" ]]; then
+        dllp="${dllp:+$dllp:}$cand_dir"
+      fi
+    done
+    if [[ -n "$dllp" ]]; then
+      export WINEDLLPATH="$dllp${WINEDLLPATH:+:$WINEDLLPATH}"
+    fi
   else
     export WINE_BIN="${WINE_BIN:-$(command -v wine 2>/dev/null || echo wine)}"
     export WINESERVER_BIN="${WINESERVER_BIN:-$(command -v wineserver 2>/dev/null || echo wineserver)}"
@@ -226,17 +240,24 @@ victory_detect_paths() {
     GAME_EXE="$GAME_DIR/game_scarlett_master.exe"
   fi
   if [[ -z "${GAME_EXE:-}" ]]; then
-    local cand
+    local cand fallback_exe=""
     for cand in \
       "$parent_dir/GTAVI/game_scarlett_master.exe" \
+      "$parent_dir/GTAVI"/*/game_scarlett_master.exe \
       "$parent_dir/GTA 6/game_scarlett_master.exe" \
       "$parent_dir/GTA 6"/*/game_scarlett_master.exe \
       "$HOME/Games"/*/game_scarlett_master.exe; do
       if [[ -f "$cand" ]]; then
-        GAME_EXE="$cand"
-        break
+        local cdir
+        cdir="$(dirname "$cand")"
+        if [[ -f "$cdir/MicrosoftGame.Config" || -f "$cdir/MicrosoftGame.config" || -f "$cdir/XboxBvhBuilder.dll" ]]; then
+          GAME_EXE="$cand"
+          break
+        fi
+        [[ -z "$fallback_exe" ]] && fallback_exe="$cand"
       fi
     done
+    [[ -z "${GAME_EXE:-}" && -n "$fallback_exe" ]] && GAME_EXE="$fallback_exe"
   fi
   if [[ -n "${GAME_EXE:-}" && -z "${GAME_DIR:-}" ]]; then
     GAME_DIR="$(dirname "$GAME_EXE")"
@@ -307,7 +328,7 @@ victory_print_dry_run() {
   local cwd="$1"; shift
   echo "# cwd: $cwd"
   local vars=(
-    WINEPREFIX WINEDEBUG WINEDLLOVERRIDES GLIBC_TUNABLES VK_DRIVER_FILES
+    WINEPREFIX WINEDEBUG WINEDLLOVERRIDES WINEDLLPATH GLIBC_TUNABLES VK_DRIVER_FILES
     VICTORY_CONFIG VICTORY_GAME_DIR VICTORY_CACHE_DIR VICTORY_DATA_DIR
     VICTORY_OUTPUT VICTORY_UM VICTORY_PIPELINE_BOOK VICTORY_COMPUTE_WAIT_MS
     VICTORY_INDIRECT_REST VICTORY_AMBIENT_AIR VICTORY_DUAL_SOURCE VICTORY_TWIN_EXACT

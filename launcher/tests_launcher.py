@@ -26,6 +26,31 @@ class LauncherTests(unittest.TestCase):
         env = build_env(cfg)
         self.assertEqual(env["VICTORY_COMPUTE_WAIT_MS"], "5000")
 
+    def test_winedllpath_and_manifest_case_insensitivity(self) -> None:
+        import tempfile
+        from launcher.config import validate_game_dump
+        from launcher.proton_installer import prefix_needs_repair
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "files/lib/vkd3d/x86_64-windows").mkdir(parents=True)
+            cfg = ProfileConfig(proton_path=str(p), cache_dir=td, data_dir=td)
+            env = build_env(cfg)
+            self.assertIn("files/lib/vkd3d/x86_64-windows", env["WINEDLLPATH"])
+
+            # Empty prefix needs repair (prevents exit code 53 STATUS_DLL_NOT_FOUND)
+            self.assertTrue(prefix_needs_repair(p / "pfx"))
+
+            # Capital-C MicrosoftGame.Config recognized
+            dump = p / "dump"
+            dump.mkdir()
+            exe = dump / "game_scarlett_master.exe"
+            exe.write_bytes(b"MZ" + b"\0" * 1024)
+            (dump / "MicrosoftGame.Config").write_text("<Game/>", encoding="utf-8")
+            ok, msg = validate_game_dump(str(exe), lang="en")
+            self.assertTrue(ok)
+            self.assertIn("MicrosoftGame.Config OK", msg)
+
     def test_presets_apply_expected_profiles(self) -> None:
         sys_info = SystemInfo(monitor_w=2560, monitor_h=1440, has_gamescope=True, vram_mib=8176)
         base = ProfileConfig(game_exe="/tmp/game.exe", victory_exe="/tmp/victory.exe")

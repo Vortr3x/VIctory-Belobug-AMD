@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import ProfileConfig, detect_mesa_icd, linux_to_wine_path
+from .proton_installer import proton_dll_paths
 
 
 @dataclass
@@ -58,6 +59,11 @@ def build_env(cfg: ProfileConfig) -> dict[str, str]:
         env["PROTON_NO_ESYNC"] = "1"
     if cfg.proton_no_fsync:
         env["PROTON_NO_FSYNC"] = "1"
+    if cfg.proton_path.strip():
+        dll_paths = proton_dll_paths(cfg.proton_path.strip())
+        if dll_paths:
+            prev = os.environ.get("WINEDLLPATH", "").strip()
+            env["WINEDLLPATH"] = ":".join(dll_paths + ([prev] if prev else []))
 
     # vkd3d-proton & Mesa RADV (local patched Mesa ICD for Unified Memory; never force nosam)
     if cfg.use_mesa_icd:
